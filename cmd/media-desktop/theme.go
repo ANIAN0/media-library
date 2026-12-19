@@ -140,7 +140,7 @@ func iconGhostBtn(c *ui.Context, p moonPalette, key string, ic *line.Icon, size 
 
 // softBtn is a subtle Moon secondary action button (no heavy OS border soup).
 func softBtn(c *ui.Context, p moonPalette, key string, ic *line.Icon, label string, tip string) bool {
-	el := ui.Row(c.Key(key)).AlignItems(ui.Center).Gap(5).Padding(6, 10).Radius(6).Background(p.surface).Border(1, p.border).Cursor(ui.CursorPointer)
+	el := ui.Row(c.Key(key)).Center().AlignItems(ui.Center).Gap(5).Padding(6, 12).Radius(6).Background(p.surface).Border(1, p.border).Cursor(ui.CursorPointer)
 	if tip != "" {
 		el.Tooltip(tip)
 	}
@@ -157,8 +157,7 @@ func softBtn(c *ui.Context, p moonPalette, key string, ic *line.Icon, label stri
 
 // primaryBtn is a crisp Moon primary action button.
 func primaryBtn(c *ui.Context, p moonPalette, key string, ic *line.Icon, label string, tip string) bool {
-	bg := p.accent
-	el := ui.Row(c.Key(key)).AlignItems(ui.Center).Gap(5).Padding(6, 12).Radius(6).Background(bg).Cursor(ui.CursorPointer)
+	el := ui.Row(c.Key(key)).Center().AlignItems(ui.Center).Gap(5).Padding(6, 12).Radius(6).Background(p.accent).Cursor(ui.CursorPointer)
 	if tip != "" {
 		el.Tooltip(tip)
 	}
@@ -201,8 +200,35 @@ func navRow(c *ui.Context, p moonPalette, key string, ic *line.Icon, label strin
 		}
 		ui.Text(c, label).FontSize(12).FontWeight(w).TextColor(textCol).SingleLine().Grow(1)
 		if suffix != "" {
-			ui.Text(c, suffix).FontSize(10).TextColor(p.caption).SingleLine()
+			pillBg := p.muted
+			pillInk := p.textMuted
+			if active {
+				pillBg = p.surface.Alpha(0.75)
+				pillInk = p.selInk
+			}
+			ui.Row(c).Padding(1, 6).Radius(8).Background(pillBg).Children(func() {
+				ui.Text(c, suffix).FontSize(10).FontWeight(500).TextColor(pillInk).SingleLine()
+			})
 		}
+	}).Clicked()
+}
+
+// footerActionBtn renders a clean compact labeled action inside the pinned sidebar footer.
+func footerActionBtn(c *ui.Context, p moonPalette, key string, ic *line.Icon, label string, danger bool, tip string) bool {
+	col := p.textMuted
+	if danger {
+		col = p.danger
+	}
+	el := ui.Row(c.Key(key)).Grow(1).Center().AlignItems(ui.Center).Gap(5).Padding(5, 8).Radius(6).Cursor(ui.CursorPointer).Tooltip(tip)
+	if el.Hovered() {
+		el.Background(p.muted)
+		if !danger {
+			col = p.text
+		}
+	}
+	return el.Children(func() {
+		lineIcon(c, ic, 12, col)
+		ui.Text(c, label).FontSize(11).FontWeight(500).TextColor(col).SingleLine()
 	}).Clicked()
 }
 
@@ -248,8 +274,8 @@ func filterChip(c *ui.Context, p moonPalette, key string, ic *line.Icon, label s
 }
 
 func sectionLabel(c *ui.Context, p moonPalette, text string, right func()) {
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(0, 8).Gap(4).Children(func() {
-		ui.Text(c, text).FontSize(11).FontWeight(500).TextColor(p.caption)
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(2, 8, 2, 8).Gap(4).Children(func() {
+		ui.Text(c, text).FontSize(11).FontWeight(600).TextColor(p.textMuted)
 		ui.Spacer(c)
 		if right != nil {
 			right()
