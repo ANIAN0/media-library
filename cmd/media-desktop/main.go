@@ -73,6 +73,7 @@ type desktopApp struct {
 	queryGen     uint64
 	loading      bool
 	loadingMore  bool
+	importing    bool
 	statusMsg    string
 	errMsg       string
 
@@ -99,17 +100,17 @@ type desktopApp struct {
 	playerKey  string
 	playerErr  string
 
-	// Separate image and video thumbnail queues so video frames never stall images
-	gen           uint64
-	genMu         sync.RWMutex
-	thumbs        map[string]*ui.Bitmap
-	thumbOrder    []string
-	thumbPending  map[string]bool
-	thumbFailed   map[string]bool
-	imgThumbJobs  chan thumbJob
-	vidThumbJobs  chan thumbJob
-	previewJobs   chan thumbJob
-	wg            sync.WaitGroup
+	// Separate queues so video cover extraction never stalls image thumbnails
+	gen          uint64
+	genMu        sync.RWMutex
+	thumbs       map[string]*ui.Bitmap
+	thumbOrder   []string
+	thumbPending map[string]bool
+	thumbFailed  map[string]bool
+	imgThumbJobs chan thumbJob
+	vidThumbJobs chan thumbJob
+	previewJobs  chan thumbJob
+	wg           sync.WaitGroup
 }
 
 func newDesktopApp(initRoot, initSelect string) (*desktopApp, error) {
@@ -162,7 +163,6 @@ func (a *desktopApp) startWorkers() {
 		a.wg.Add(1)
 		go a.thumbWorker(a.vidThumbJobs)
 	}
-	// Dedicated high-priority worker for the active detail preview
 	a.wg.Add(1)
 	go a.thumbWorker(a.previewJobs)
 }
@@ -177,7 +177,6 @@ func (a *desktopApp) thumbWorker(ch <-chan thumbJob) {
 			if !ok {
 				return
 			}
-			// Drop stale off-screen/old-library work before touching disk.
 			if !job.isPreview && job.gen != a.currentGen() {
 				continue
 			}
@@ -450,7 +449,6 @@ func (a *desktopApp) startWatcher(lib core.Library) {
 			if a.currentGen() != gen || idx == nil {
 				return
 			}
-			// Incrementally scan only the changed folders in background.
 			changed := false
 			for _, rel := range dirtyDirs {
 				if a.currentGen() != gen {
@@ -466,7 +464,7 @@ func (a *desktopApp) startWatcher(lib core.Library) {
 					if a.currentGen() != gen {
 						return
 					}
-					a.statusMsg = "检测到目录变更，已自动更新"
+					a.statusMsg = "已自动同步目录变动"
 					a.runQueryAsync(true, "")
 				})
 			}
@@ -503,6 +501,77 @@ func (a *desktopApp) pickAndAddLibrary() {
 	}
 	a.reloadLibraries()
 	a.openLibrary(lib, "", "")
+}
+
+func (a *desktopApp) pickAndImportFiles() {
+	if a.activeLib == nil {
+		return
+	}
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:   a.win,
+		Title:    "选择要导入的图片或视频（将复制到当前库目录）",
+		Multiple: true,
+		Filters: []mygo.FileFilter{
+			{Name: "图片和视频", Extensions: []string{"jpg", "jpeg", "png", "webp", "bmp", "gif", "mp4", "mov", "m4v", "webm", "mkv"}},
+		},
+	})
+	if err != nil || len(paths) == 0 {
+		return
+	}
+	a.importFilesAsync(paths)
+}
+
+func (a *desktopApp) importFilesAsync(paths []string) {
+	if a.activeLib == nil || a.activeIdx == nil || a.importing || len(paths) == 0 {
+		return
+	}
+	lib := *a.activeLib
+	idx := a.activeIdx
+	scope := a.scopeRel
+	gen := a.currentGen()
+	a.importing = true
+	a.statusMsg = fmt.Sprintf("正在复制 %d 个文件…", len(paths))
+	a.errMsg = ""
+
+	go func() {
+		rep, err := core.ImportFilesToFolder(a.ctx, lib, scope, paths)
+		if rep.Imported > 0 && a.currentGen() == gen {
+			_, _ = idx.ScanLibrary(a.ctx, lib, core.IndexOptions{ScopeRel: scope}, nil)
+		}
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			if a.currentGen() != gen {
+				return
+			}
+			a.importing = false
+			if err != nil {
+				a.errMsg = err.Error()
+			} else if len(rep.Errors) > 0 {
+				a.errMsg = rep.Errors[0]
+			}
+			if rep.Imported > 0 {
+				a.statusMsg = fmt.Sprintf("已导入 %d 个文件", rep.Imported)
+				if rep.Skipped > 0 {
+					a.statusMsg += fmt.Sprintf("（跳过 %d）", rep.Skipped)
+				}
+				a.runQueryAsync(true, "")
+			} else if rep.Skipped > 0 {
+				a.statusMsg = fmt.Sprintf("跳过 %d 个不支持或已存在的文件", rep.Skipped)
+			}
+		})
+	}()
+}
+
+func (a *desktopApp) openActiveFolder() {
+	if a.activeLib == nil {
+		return
+	}
+	abs, _, err := core.ResolveWithinRoot(a.activeLib.RootPath, a.scopeRel)
+	if err == nil {
+		_ = core.OpenWithSystem(abs)
+	}
 }
 
 func (a *desktopApp) forgetActiveLibrary() {
@@ -810,6 +879,8 @@ func (a *desktopApp) loadActiveDetailMedia() {
 }
 
 func (a *desktopApp) view(c *ui.Context) {
+	p := applyMoonTheme(c)
+
 	if a.detailCard != nil && c.Shortcut(0, ui.KeyEscape) {
 		if a.lightbox {
 			a.lightbox = false
@@ -831,7 +902,6 @@ func (a *desktopApp) view(c *ui.Context) {
 		}
 	}
 
-	// Debounce search text changes and run off main thread.
 	if a.searchQuery != a.lastQuery {
 		a.lastQuery = a.searchQuery
 		a.lastSearchAt = time.Now()
@@ -842,197 +912,155 @@ func (a *desktopApp) view(c *ui.Context) {
 		a.runQueryAsync(true, "")
 	}
 
-	t := c.Theme()
-	ui.Row(c).Fill().Background(t.Background).Children(func() {
+	ui.Row(c).Fill().Background(p.bg).Children(func() {
 		if a.lightbox && a.detailCard != nil {
-			a.viewDetail(c, t, true)
+			a.viewDetail(c, p, true)
 			return
 		}
-		a.viewSidebar(c, t)
-		ui.Divider(c)
-		a.viewMain(c, t)
+		a.viewSidebar(c, p)
+		a.viewMain(c, p)
 		if a.detailCard != nil {
-			ui.Divider(c)
-			a.viewDetail(c, t, false)
+			a.viewDetail(c, p, false)
 		}
 	})
 }
 
-func lineIcon(c *ui.Context, ic *line.Icon, size float32, color ui.Color) {
-	ic.View(c, line.Options{
-		Size:        size,
-		Color:       color,
-		StrokeWidth: 1.75,
-		Still:       true,
-	})
-}
-
-func (a *desktopApp) viewSidebar(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Width(232).FillHeight().Background(t.Surface).Padding(12).Gap(10).Children(func() {
-		// Header
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-			kubai.Images().View(c, kubai.Options{Size: 22, NoShadow: true})
-			ui.Text(c, "媒体库").FontSize(15).Bold()
+func (a *desktopApp) viewSidebar(c *ui.Context, p moonPalette) {
+	ui.Column(c).Width(236).FillHeight().Background(p.sidebar).BorderWidth(0, 1, 0, 0).BorderColor(p.border).Children(func() {
+		// 52px header strip aligned with main toolbar
+		ui.Row(c).Height(52).FillWidth().AlignItems(ui.Center).Padding(0, 12, 0, 14).Gap(8).BorderWidth(0, 0, 1, 0).BorderColor(p.border).Children(func() {
+			kubai.Images().View(c, kubai.Options{Size: 20, NoShadow: true})
+			ui.Text(c, "媒体库").FontSize(14).FontWeight(600).TextColor(p.text)
 			ui.Spacer(c)
-			if ui.Button(c.Key("add-lib"), "").Tooltip("添加本地目录").Padding(5, 7).Children(func() {
-				lineIcon(c, line.FolderPlus(), 15, t.Text)
-			}).Clicked() {
+			if iconGhostBtn(c, p, "add-lib", line.FolderPlus(), 15, p.textMuted, "添加本地目录") {
 				a.pickAndAddLibrary()
 			}
 		})
 
-		if len(a.libraries) == 0 {
-			ui.Text(c, "尚未登记目录").FontSize(12).TextColor(t.TextMuted).Padding(4, 2)
-			return
-		}
-
-		// Libraries
-		ui.Column(c).Gap(3).Children(func() {
-			for _, lib := range a.libraries {
-				libCopy := lib
-				active := a.activeLib != nil && a.activeLib.ID == lib.ID
-				labelColor := t.Text
-				bg := t.Surface
-				if active {
-					bg = t.Selection
-				}
-				if lib.State == "offline" {
-					labelColor = t.Danger
-				}
-				row := ui.Row(c.Key("lib-"+lib.ID)).FillWidth().AlignItems(ui.Center).Gap(6).Padding(6, 8).Radius(6).Background(bg)
-				if active {
-					row.Border(1, t.Border)
-				}
-				if row.Children(func() {
-					lineIcon(c, line.HardDrive(), 14, labelColor)
-					ui.Text(c, lib.Name).FontSize(12).TextColor(labelColor).SingleLine().Grow(1)
-					if lib.State == "offline" {
-						ui.Text(c, "离线").FontSize(10).TextColor(t.Danger)
-					}
-				}).Clicked() {
-					a.openLibrary(libCopy, "", "")
-				}
-			}
-		})
-
-		if a.activeLib != nil {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				if ui.Button(c.Key("forget-lib"), "").Tooltip("仅移除登记，不删除原文件").Disabled(a.scanning).Padding(4, 8).Children(func() {
-					lineIcon(c, line.Trash(), 13, t.TextMuted)
-					ui.Text(c, "移除登记").FontSize(11).TextColor(t.TextMuted)
-				}).Clicked() {
-					a.forgetActiveLibrary()
-				}
-			})
-		}
-
-		ui.Divider(c)
-
-		// Authors (from post.json)
-		if len(a.authors) > 0 {
-			ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-				lineIcon(c, line.User(), 12, t.TextMuted)
-				ui.Text(c, "作者").FontSize(11).Bold().TextColor(t.TextMuted)
-				ui.Spacer(c)
-				if a.authorID != "" {
-					if ui.Button(c.Key("clr-author"), "").Tooltip("显示全部作者").Padding(2, 4).Children(func() {
-						lineIcon(c, line.X(), 11, t.TextMuted)
-					}).Clicked() {
-						a.authorID = ""
-						a.runQueryAsync(true, "")
-					}
-				}
-			})
-			ui.Column(c).Gap(2).Children(func() {
-				limit := min(6, len(a.authors))
-				for i := 0; i < limit; i++ {
-					au := a.authors[i]
-					name := au.AuthorName
-					if strings.TrimSpace(name) == "" {
-						name = au.AuthorID
-					}
-					active := a.authorID == au.AuthorID
-					bg := t.Surface
-					if active {
-						bg = t.Selection
-					}
-					if ui.Row(c.Key("au-"+au.AuthorID)).FillWidth().AlignItems(ui.Center).Gap(6).Padding(4, 8).Radius(6).Background(bg).Children(func() {
-						ui.Text(c, name).FontSize(12).SingleLine().Grow(1)
-						ui.Textf(c, "%d", au.PostCount).FontSize(10).TextColor(t.TextMuted)
-					}).Clicked() {
-						if active {
-							a.authorID = ""
-						} else {
-							a.authorID = au.AuthorID
-						}
-						a.runQueryAsync(true, "")
-					}
-				}
-			})
-			ui.Divider(c)
-		}
-
-		// Folder navigation
-		ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-			lineIcon(c, line.FolderOpen(), 12, t.TextMuted)
-			ui.Text(c, "目录").FontSize(11).Bold().TextColor(t.TextMuted)
-			ui.Spacer(c)
-			if a.scopeRel != "" {
-				if ui.Button(c.Key("dir-up"), "").Tooltip("返回上级目录").Padding(2, 5).Children(func() {
-					lineIcon(c, line.ArrowUp(), 12, t.Text)
-				}).Clicked() {
-					parent := path.Dir(a.scopeRel)
-					if parent == "." || parent == "/" {
-						parent = ""
-					}
-					a.scopeRel = parent
-					a.savePrefs()
-					a.runQueryAsync(true, "")
-				}
-			}
-		})
-
-		if a.scopeRel != "" {
-			if ui.Row(c.Key("dir-all")).FillWidth().AlignItems(ui.Center).Gap(6).Padding(4, 8).Radius(6).Background(t.Background).Children(func() {
-				lineIcon(c, line.LayoutGrid(), 12, t.TextMuted)
-				ui.Text(c, "全部文件").FontSize(12).TextColor(t.TextMuted)
-			}).Clicked() {
-				a.scopeRel = ""
-				a.savePrefs()
-				a.runQueryAsync(true, "")
-			}
-		}
-
 		ui.Scroll(c).Grow(1).Children(func() {
-			ui.Column(c).Gap(2).Children(func() {
-				for _, f := range a.folders {
-					fCopy := f
-					if ui.Row(c.Key("fld-"+f.ID)).FillWidth().AlignItems(ui.Center).Gap(6).Padding(5, 8).Radius(6).Children(func() {
-						lineIcon(c, line.Folder(), 13, t.TextMuted)
-						ui.Text(c, f.Name).FontSize(12).SingleLine().Grow(1)
-					}).Clicked() {
-						a.scopeRel = fCopy.RelPath
-						a.savePrefs()
-						a.runQueryAsync(true, "")
+			ui.Column(c).FillWidth().Padding(10, 8).Gap(12).Children(func() {
+				// Libraries section
+				ui.Column(c).FillWidth().Gap(3).Children(func() {
+					sectionLabel(c, p, "已挂载目录", nil)
+					if len(a.libraries) == 0 {
+						ui.Text(c, "暂无目录").FontSize(12).TextColor(p.caption).Padding(6, 8)
 					}
+					for _, lib := range a.libraries {
+						libCopy := lib
+						active := a.activeLib != nil && a.activeLib.ID == lib.ID
+						suffix := ""
+						danger := lib.State == "offline"
+						if danger {
+							suffix = "离线"
+						}
+						if navRow(c, p, "lib-"+lib.ID, line.HardDrive(), lib.Name, suffix, active, danger) {
+							a.openLibrary(libCopy, "", "")
+						}
+					}
+					if a.activeLib != nil {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Padding(4, 4, 0, 4).Children(func() {
+							if iconGhostBtn(c, p, "open-root-sb", line.FolderOpen(), 13, p.textMuted, "在资源管理器打开此目录") {
+								a.openActiveFolder()
+							}
+							if !a.scanning {
+								if iconGhostBtn(c, p, "forget-lib", line.Trash(), 13, p.textMuted, "移除登记（不删原文件）") {
+									a.forgetActiveLibrary()
+								}
+							}
+						})
+					}
+				})
+
+				// Authors section (auto-populated from post.json)
+				if len(a.authors) > 0 {
+					ui.Column(c).FillWidth().Gap(3).Children(func() {
+						sectionLabel(c, p, "作者", func() {
+							if a.authorID != "" {
+								if iconGhostBtn(c, p, "clr-author", line.X(), 11, p.caption, "显示全部作者") {
+									a.authorID = ""
+									a.runQueryAsync(true, "")
+								}
+							}
+						})
+						limit := min(8, len(a.authors))
+						for i := 0; i < limit; i++ {
+							au := a.authors[i]
+							name := au.AuthorName
+							if strings.TrimSpace(name) == "" {
+								name = au.AuthorID
+							}
+							active := a.authorID == au.AuthorID
+							if navRow(c, p, "au-"+au.AuthorID, line.User(), name, strconv.Itoa(au.PostCount), active, false) {
+								if active {
+									a.authorID = ""
+								} else {
+									a.authorID = au.AuthorID
+								}
+								a.runQueryAsync(true, "")
+							}
+						}
+					})
 				}
-				if len(a.folders) == 0 && a.activeLib != nil {
-					ui.Text(c, "无子目录").FontSize(11).TextColor(t.TextMuted).Padding(4, 8)
+
+				// Subfolders section
+				if a.activeLib != nil {
+					ui.Column(c).FillWidth().Gap(3).Children(func() {
+						sectionLabel(c, p, "子目录", func() {
+							if a.scopeRel != "" {
+								if iconGhostBtn(c, p, "dir-up", line.ArrowUp(), 12, p.textMuted, "返回上级") {
+									parent := path.Dir(a.scopeRel)
+									if parent == "." || parent == "/" {
+										parent = ""
+									}
+									a.scopeRel = parent
+									a.savePrefs()
+									a.runQueryAsync(true, "")
+								}
+							}
+						})
+						if a.scopeRel != "" {
+							if navRow(c, p, "dir-all", line.LayoutGrid(), "全部文件", "", false, false) {
+								a.scopeRel = ""
+								a.savePrefs()
+								a.runQueryAsync(true, "")
+							}
+						}
+						for _, f := range a.folders {
+							fCopy := f
+							if navRow(c, p, "fld-"+f.ID, line.Folder(), f.Name, "", false, false) {
+								a.scopeRel = fCopy.RelPath
+								a.savePrefs()
+								a.runQueryAsync(true, "")
+							}
+						}
+						if len(a.folders) == 0 {
+							ui.Text(c, "无子目录").FontSize(11).TextColor(p.caption).Padding(4, 8)
+						}
+					})
 				}
 			})
 		})
 	})
 }
 
-func (a *desktopApp) viewMain(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Grow(1).FillHeight().Padding(14).Gap(10).Children(func() {
-		// Top toolbar
-		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.SearchField(c.Key("search"), &a.searchQuery).Placeholder("搜索文件名、作者、正文…").Width(240)
+func (a *desktopApp) viewMain(c *ui.Context, p moonPalette) {
+	mainEl := ui.Column(c).Grow(1).FillHeight().Background(p.bg)
 
-			prevTab := a.typeTab
-			ui.Segmented(c.Key("kind"), &a.typeTab, "全部", "图片", "GIF", "视频")
-			if a.typeTab != prevTab {
+	// Whole-stage native file drop target (copies dropped images/videos into current folder)
+	dragOver := false
+	if a.activeLib != nil {
+		if files := mainEl.DroppedFiles(); len(files) > 0 {
+			a.importFilesAsync(files)
+		}
+		dragOver = mainEl.FileDragOver()
+	}
+
+	mainEl.Children(func() {
+		// 52px Moon-style top toolbar
+		ui.Row(c).Height(52).FillWidth().AlignItems(ui.Center).Padding(0, 14).Gap(8).Background(p.surface).BorderWidth(0, 0, 1, 0).BorderColor(p.border).Children(func() {
+			ui.SearchField(c.Key("search"), &a.searchQuery).Placeholder("搜索文件名、作者、正文…").Width(220)
+
+			if segTabs(c, p, &a.typeTab, "全部", "图片", "GIF", "视频") {
 				a.savePrefs()
 				a.runQueryAsync(true, "")
 			}
@@ -1044,10 +1072,7 @@ func (a *desktopApp) viewMain(c *ui.Context, t *ui.Theme) {
 			case "size":
 				sortLabel = "大小"
 			}
-			if ui.Button(c.Key("sort-by"), "").Tooltip("切换排序字段").Padding(5, 8).Children(func() {
-				lineIcon(c, line.Sort(), 13, t.Text)
-				ui.Text(c, sortLabel).FontSize(12)
-			}).Clicked() {
+			if softBtn(c, p, "sort-by", line.Sort(), sortLabel, "切换排序字段") {
 				switch a.sortBy {
 				case "time":
 					a.sortBy = "name"
@@ -1059,12 +1084,11 @@ func (a *desktopApp) viewMain(c *ui.Context, t *ui.Theme) {
 				a.savePrefs()
 				a.runQueryAsync(true, "")
 			}
-
 			ordLabel := "降序"
 			if a.order == "asc" {
 				ordLabel = "升序"
 			}
-			if ui.Button(c.Key("sort-ord"), ordLabel).Tooltip("切换升降序").Clicked() {
+			if softBtn(c, p, "sort-ord", nil, ordLabel, "切换升降序") {
 				if a.order == "desc" {
 					a.order = "asc"
 				} else {
@@ -1077,200 +1101,221 @@ func (a *desktopApp) viewMain(c *ui.Context, t *ui.Theme) {
 			ui.Spacer(c)
 
 			if a.activeLib != nil {
-				if a.scanning {
+				if softBtn(c, p, "import-files", line.Upload(), "导入文件", "复制选中的图片/视频到当前目录") {
+					a.pickAndImportFiles()
+				}
+				if a.scanning || a.importing {
 					ui.Spinner(c)
-					if ui.Button(c.Key("cancel-scan"), "").Tooltip("停止扫描").Padding(5, 8).Children(func() {
-						lineIcon(c, line.CircleStop(), 14, t.Danger)
-						ui.Text(c, "停止").FontSize(12)
-					}).Clicked() {
-						a.cancelScan()
+					if a.scanning {
+						if softBtn(c, p, "cancel-scan", line.CircleStop(), "停止", "停止扫描") {
+							a.cancelScan()
+						}
 					}
 				} else {
-					if ui.PrimaryButton(c.Key("rescan"), "").Tooltip("重新扫描当前范围").Padding(5, 10).Children(func() {
-						lineIcon(c, line.RotateCcw(), 13, t.AccentText)
-						ui.Text(c, "刷新").FontSize(12).TextColor(t.AccentText)
-					}).Clicked() {
+					if primaryBtn(c, p, "rescan", line.RotateCcw(), "刷新", "重新核对当前目录") {
 						a.startScan(a.scopeRel)
 					}
 				}
 			}
 		})
 
-		// Filter chips & status strip
+		// Filter chips & status bar
 		if a.scopeRel != "" || a.authorID != "" || a.statusMsg != "" || a.errMsg != "" {
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(8, 14, 0, 14).Gap(8).Children(func() {
 				if a.scopeRel != "" {
-					if ui.Row(c.Key("chip-scope")).AlignItems(ui.Center).Gap(4).Padding(2, 8).Radius(12).Background(t.Surface).Border(1, t.Border).Children(func() {
-						lineIcon(c, line.Folder(), 11, t.TextMuted)
-						ui.Text(c, a.scopeRel).FontSize(11).TextColor(t.Text)
-						lineIcon(c, line.X(), 11, t.TextMuted)
-					}).Clicked() {
+					if filterChip(c, p, "chip-scope", line.Folder(), a.scopeRel) {
 						a.scopeRel = ""
 						a.savePrefs()
 						a.runQueryAsync(true, "")
 					}
 				}
 				if a.authorID != "" {
-					if ui.Row(c.Key("chip-author")).AlignItems(ui.Center).Gap(4).Padding(2, 8).Radius(12).Background(t.Surface).Border(1, t.Border).Children(func() {
-						lineIcon(c, line.User(), 11, t.TextMuted)
-						ui.Text(c, a.authorID).FontSize(11).TextColor(t.Text)
-						lineIcon(c, line.X(), 11, t.TextMuted)
-					}).Clicked() {
+					if filterChip(c, p, "chip-author", line.User(), a.authorID) {
 						a.authorID = ""
 						a.runQueryAsync(true, "")
 					}
 				}
 				if a.statusMsg != "" {
-					ui.Text(c, a.statusMsg).FontSize(11).TextColor(t.TextMuted).SingleLine()
+					ui.Text(c, a.statusMsg).FontSize(11).TextColor(p.caption).SingleLine()
 				}
 				if a.errMsg != "" {
-					ui.Text(c, a.errMsg).FontSize(11).TextColor(t.Danger).SingleLine()
+					ui.Text(c, a.errMsg).FontSize(11).TextColor(p.danger).SingleLine()
 				}
 			})
 		}
 
-		// Onboarding empty state
-		if a.activeLib == nil {
-			ui.Column(c).Fill().Center().Gap(14).Children(func() {
-				kubai.Images().View(c, kubai.Options{Size: 56})
-				ui.Text(c, "选择一个本地目录作为媒体库").FontSize(17).Bold()
-				if ui.PrimaryButton(c.Key("empty-add"), "").Padding(8, 16).Children(func() {
-					lineIcon(c, line.FolderPlus(), 15, t.AccentText)
-					ui.Text(c, "添加本地目录").FontSize(13).TextColor(t.AccentText)
-				}).Clicked() {
-					a.pickAndAddLibrary()
-				}
-			})
-			return
-		}
+		// Content canvas
+		canvas := ui.Box(c).Grow(1).FillWidth()
+		canvas.Children(func() {
+			if a.activeLib == nil {
+				ui.Column(c).Fill().Center().Gap(14).Padding(24).Children(func() {
+					kubai.Images().View(c, kubai.Options{Size: 60})
+					ui.Text(c, "选择一个本地目录开始").FontSize(17).FontWeight(600).TextColor(p.text)
+					ui.Text(c, "直接浏览已有图片和视频，不搬移、不改动原文件").FontSize(12).TextColor(p.textMuted)
+					if primaryBtn(c, p, "empty-add", line.FolderPlus(), "选择本地目录", "") {
+						a.pickAndAddLibrary()
+					}
+				})
+				return
+			}
 
-		if len(a.cards) == 0 {
-			ui.Column(c).Fill().Center().Gap(10).Children(func() {
-				if a.scanning || a.loading {
-					ui.Spinner(c)
-					ui.Text(c, "正在加载首批媒体…").FontSize(13).TextColor(t.TextMuted)
-				} else {
-					lineIcon(c, line.SearchX(), 32, t.TextMuted)
-					ui.Text(c, "没有匹配的媒体").FontSize(14).TextColor(t.TextMuted)
-					if a.searchQuery != "" || a.typeTab != 0 || a.authorID != "" || a.scopeRel != "" {
-						if ui.Button(c.Key("clear-filter"), "清除筛选").Clicked() {
+			if len(a.cards) == 0 {
+				ui.Column(c).Fill().Center().Gap(14).Padding(24).Children(func() {
+					if a.scanning || a.loading || a.importing {
+						ui.Spinner(c)
+						ui.Text(c, "正在加载媒体…").FontSize(13).TextColor(p.textMuted)
+						return
+					}
+					kubai.FolderOpen().View(c, kubai.Options{Size: 52})
+					if a.searchQuery != "" || a.typeTab != 0 || a.authorID != "" {
+						ui.Text(c, "没有符合条件的媒体").FontSize(15).FontWeight(500).TextColor(p.text)
+						if softBtn(c, p, "clear-filter", line.X(), "清除筛选", "") {
 							a.searchQuery = ""
 							a.typeTab = 0
 							a.authorID = ""
-							a.scopeRel = ""
 							a.savePrefs()
 							a.runQueryAsync(true, "")
 						}
-					}
-				}
-			})
-			return
-		}
-
-		// Virtualized media grid
-		a.gridState.Key = func(i int) any { return a.cards[i].ID }
-		a.gridState.Label = func(i int) string { return a.cards[i].Title }
-		a.gridState.Selected = &a.selectedID
-
-		ui.GridView(c, &a.gridState, len(a.cards), 168, 196, func(i int) {
-			card := a.cards[i]
-			a.enqueueThumb(card)
-			key := thumbCacheKey(card.PrimaryFile.ID, card.PrimaryFile.Version)
-			bmp := a.thumbs[key]
-			selected := a.detailCard != nil && a.detailCard.ID == card.ID
-
-			cardEl := ui.Column(c).Fill().Padding(6).Gap(5).Radius(8).Background(t.Surface)
-			if selected {
-				cardEl.Border(2, t.Accent)
-			} else {
-				cardEl.Border(1, t.Border)
-			}
-
-			cardEl.Children(func() {
-				ui.Box(c).Grow(1).FillWidth().Clip().Radius(6).Background(t.Background).Children(func() {
-					if bmp != nil {
-						ui.Image(c, bmp).Fill().Fit(ui.Cover)
-						bmp.ReleasePixels()
 					} else {
-						ui.Box(c).Fill().Center().Children(func() {
-							switch card.Kind {
-							case core.KindVideo:
-								lineIcon(c, line.Video(), 22, t.TextMuted)
-							case core.KindGIF:
-								lineIcon(c, line.Sparkles(), 20, t.TextMuted)
-							default:
-								lineIcon(c, line.Image(), 20, t.TextMuted)
+						ui.Text(c, "当前目录还没有图片或视频").FontSize(15).FontWeight(500).TextColor(p.text)
+						ui.Text(c, "拖入文件到此窗口，或选择下面任意方式添加").FontSize(12).TextColor(p.textMuted)
+						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+							if primaryBtn(c, p, "empty-import", line.Upload(), "导入文件（复制）", "复制选中的图片/视频进当前目录") {
+								a.pickAndImportFiles()
+							}
+							if softBtn(c, p, "empty-open-dir", line.FolderOpen(), "打开此目录", "放入文件后将自动显示") {
+								a.openActiveFolder()
+							}
+							if softBtn(c, p, "empty-add-other", line.FolderPlus(), "挂载已有目录", "") {
+								a.pickAndAddLibrary()
 							}
 						})
 					}
-
-					// Compact floating corner badge (video / GIF / live photo)
-					if card.CardKind == core.CardKindPair {
-						ui.Row(c).Absolute().Top(6).Left(6).AlignItems(ui.Center).Gap(3).Padding(2, 6).Radius(10).Background(ui.Hex("#111827")).Opacity(0.82).Children(func() {
-							lineIcon(c, line.ImagePlay(), 11, ui.Hex("#FFFFFF"))
-							ui.Text(c, "实况").FontSize(10).TextColor(ui.Hex("#FFFFFF"))
-						})
-					} else if card.Kind == core.KindVideo {
-						ui.Row(c).Absolute().Top(6).Right(6).AlignItems(ui.Center).Gap(2).Padding(2, 6).Radius(10).Background(ui.Hex("#111827")).Opacity(0.82).Children(func() {
-							lineIcon(c, line.Play(), 10, ui.Hex("#FFFFFF"))
-						})
-					} else if card.Kind == core.KindGIF {
-						ui.Row(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(10).Background(ui.Hex("#111827")).Opacity(0.82).Children(func() {
-							ui.Text(c, "GIF").FontSize(9).Bold().TextColor(ui.Hex("#FFFFFF"))
-						})
-					}
 				})
-
-				ui.Text(c, card.Title).FontSize(12).SingleLine()
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Text(c, card.DisplayTime).FontSize(10).TextColor(t.TextMuted).SingleLine().Grow(1)
-					ui.Text(c, formatBytes(card.Size)).FontSize(10).TextColor(t.TextMuted).SingleLine()
-				})
-			})
-		}).Grow(1).Gap(10)
-
-		if a.selectedID != a.lastSelID {
-			a.lastSelID = a.selectedID
-			if a.selectedID >= 0 && a.selectedID < len(a.cards) {
-				a.showDetail(a.cards[a.selectedID])
+				return
 			}
-		}
 
-		if a.nextCursor != "" {
-			ui.Row(c).Center().Padding(4).Children(func() {
-				if ui.Button(c.Key("load-more"), "加载更多").Disabled(a.loadingMore).Clicked() {
-					a.runQueryAsync(false, "")
+			ui.Column(c).Fill().Padding(14).Gap(10).Children(func() {
+				a.gridState.Key = func(i int) any { return a.cards[i].ID }
+				a.gridState.Label = func(i int) string { return a.cards[i].Title }
+				a.gridState.Selected = &a.selectedID
+
+				ui.GridView(c, &a.gridState, len(a.cards), 174, 200, func(i int) {
+					card := a.cards[i]
+					a.enqueueThumb(card)
+					key := thumbCacheKey(card.PrimaryFile.ID, card.PrimaryFile.Version)
+					bmp := a.thumbs[key]
+					selected := a.detailCard != nil && a.detailCard.ID == card.ID
+
+					cardEl := ui.Column(c).Fill().Padding(6).Gap(6).Radius(10).Background(p.surface).Cursor(ui.CursorPointer)
+					if selected {
+						cardEl.Border(2, p.accent)
+					} else {
+						cardEl.Border(1, p.border).Shadow(0, 1, 3, 0, p.cardShadow)
+					}
+
+					cardEl.Children(func() {
+						ui.Box(c).Grow(1).FillWidth().Clip().Radius(7).Background(p.muted).Children(func() {
+							if bmp != nil {
+								ui.Image(c, bmp).Fill().Fit(ui.Cover)
+								bmp.ReleasePixels()
+							} else {
+								ui.Box(c).Fill().Center().Children(func() {
+									switch card.Kind {
+									case core.KindVideo:
+										lineIcon(c, line.Video(), 22, p.caption)
+									case core.KindGIF:
+										lineIcon(c, line.Sparkles(), 20, p.caption)
+									default:
+										lineIcon(c, line.Image(), 20, p.caption)
+									}
+								})
+							}
+
+							if card.CardKind == core.CardKindPair {
+								ui.Row(c).Absolute().Top(6).Left(6).AlignItems(ui.Center).Gap(3).Padding(2, 6).Radius(10).Background(p.badgeBg).Children(func() {
+									lineIcon(c, line.ImagePlay(), 11, p.badgeInk)
+									ui.Text(c, "实况").FontSize(10).TextColor(p.badgeInk)
+								})
+							} else if card.Kind == core.KindVideo {
+								ui.Row(c).Absolute().Top(6).Right(6).AlignItems(ui.Center).Padding(3, 5).Radius(10).Background(p.badgeBg).Children(func() {
+									lineIcon(c, line.Play(), 10, p.badgeInk)
+								})
+							} else if card.Kind == core.KindGIF {
+								ui.Row(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(10).Background(p.badgeBg).Children(func() {
+									ui.Text(c, "GIF").FontSize(9).FontWeight(600).TextColor(p.badgeInk)
+								})
+							}
+						})
+
+						ui.Column(c).FillWidth().Padding(0, 2).Gap(1).Children(func() {
+							ui.Text(c, card.Title).FontSize(12).FontWeight(500).TextColor(p.text).SingleLine()
+							ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, card.DisplayTime).FontSize(10).TextColor(p.caption).SingleLine().Grow(1)
+								ui.Text(c, formatBytes(card.Size)).FontSize(10).TextColor(p.caption).SingleLine()
+							})
+						})
+					})
+				}).Grow(1).Gap(12)
+
+				if a.selectedID != a.lastSelID {
+					a.lastSelID = a.selectedID
+					if a.selectedID >= 0 && a.selectedID < len(a.cards) {
+						a.showDetail(a.cards[a.selectedID])
+					}
+				}
+
+				if a.nextCursor != "" {
+					ui.Row(c).Center().Padding(4).Children(func() {
+						if softBtn(c, p, "load-more", line.ChevronRight(), "加载更多", "") && !a.loadingMore {
+							a.runQueryAsync(false, "")
+						}
+					})
 				}
 			})
-		}
+
+			// Live drag-over visual feedback overlay
+			if dragOver {
+				ui.Box(c).Absolute().Top(12).Left(12).Right(12).Bottom(12).Radius(12).
+					Background(p.dropOverlay).Border(2, p.accent).BorderStyle(ui.BorderDashed).
+					Center().Children(func() {
+					ui.Column(c).Center().Gap(8).Children(func() {
+						lineIcon(c, line.Upload(), 32, p.accent)
+						ui.Text(c, "松开以复制导入到当前目录").FontSize(15).FontWeight(600).TextColor(p.selInk)
+					})
+				})
+			}
+		})
 	})
 }
 
-func (a *desktopApp) viewDetail(c *ui.Context, t *ui.Theme, full bool) {
+func (a *desktopApp) viewDetail(c *ui.Context, p moonPalette, full bool) {
 	card := a.detailCard
-	panel := ui.Column(c).FillHeight().Background(t.Surface).Padding(12).Gap(10)
+	panel := ui.Column(c).FillHeight().Background(p.surface)
 	if full {
 		panel.Fill()
 	} else {
-		panel.Width(380)
+		panel.Width(372).BorderWidth(0, 0, 0, 1).BorderColor(p.border)
 	}
 
 	panel.Children(func() {
-		// Header
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, card.Title).FontSize(14).Bold().SingleLine().Grow(1)
-			if ui.Button(c.Key("toggle-lb"), "").Tooltip("切换大图模式").Padding(4, 6).Children(func() {
-				if full {
-					lineIcon(c, line.Minimize(), 14, t.Text)
-				} else {
-					lineIcon(c, line.Maximize(), 14, t.Text)
-				}
-			}).Clicked() {
+		// 52px header strip aligned with sidebar & toolbar
+		ui.Row(c).Height(52).FillWidth().AlignItems(ui.Center).Padding(0, 12, 0, 14).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(p.border).Children(func() {
+			ui.Text(c, card.Title).FontSize(13).FontWeight(600).TextColor(p.text).SingleLine().Grow(1)
+			if iconGhostBtn(c, p, "prev-item", line.ChevronLeft(), 15, p.textMuted, "上一张 (←)") {
+				a.stepSelection(-1)
+			}
+			if iconGhostBtn(c, p, "next-item", line.ChevronRight(), 15, p.textMuted, "下一张 (→)") {
+				a.stepSelection(1)
+			}
+			lbIcon := line.Maximize()
+			if full {
+				lbIcon = line.Minimize()
+			}
+			if iconGhostBtn(c, p, "toggle-lb", lbIcon, 14, p.textMuted, "切换大图模式") {
 				a.lightbox = !a.lightbox
 			}
-			if ui.Button(c.Key("close-detail"), "").Tooltip("关闭 (Esc)").Padding(4, 6).Children(func() {
-				lineIcon(c, line.X(), 14, t.Text)
-			}).Clicked() {
+			if iconGhostBtn(c, p, "close-detail", line.X(), 15, p.textMuted, "关闭 (Esc)") {
 				a.closeDetail()
 				return
 			}
@@ -1279,178 +1324,154 @@ func (a *desktopApp) viewDetail(c *ui.Context, t *ui.Theme, full bool) {
 			return
 		}
 
-		// Quick action bar
-		copied := !a.copiedAt.IsZero() && time.Since(a.copiedAt) < 1500*time.Millisecond
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-			if ui.Button(c.Key("prev-item"), "").Tooltip("上一张 (←)").Padding(4, 6).Children(func() {
-				lineIcon(c, line.ChevronLeft(), 14, t.Text)
-			}).Clicked() {
-				a.stepSelection(-1)
-			}
-			if ui.Button(c.Key("next-item"), "").Tooltip("下一张 (→)").Padding(4, 6).Children(func() {
-				lineIcon(c, line.ChevronRight(), 14, t.Text)
-			}).Clicked() {
-				a.stepSelection(1)
-			}
-			ui.Spacer(c)
-			if ui.Button(c.Key("copy-path"), "").Tooltip("复制文件绝对路径").Padding(4, 8).Children(func() {
+		body := ui.Column(c).Grow(1).FillWidth().Padding(14).Gap(12)
+		body.Children(func() {
+			// Action bar
+			copied := !a.copiedAt.IsZero() && time.Since(a.copiedAt) < 1500*time.Millisecond
+			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				copyLabel := "复制路径"
+				copyIc := line.Copy()
 				if copied {
-					lineIcon(c, line.Check(), 13, t.Success)
-					ui.Text(c, "已复制").FontSize(11).TextColor(t.Success)
+					copyLabel = "已复制"
+					copyIc = line.Check()
+				}
+				if softBtn(c, p, "copy-path", copyIc, copyLabel, "复制文件绝对路径") {
+					if _, abs, err := a.activeTargetFile(); err == nil {
+						c.WriteClipboard(abs)
+						a.copiedAt = time.Now()
+					}
+				}
+				if softBtn(c, p, "reveal-exp", line.FolderOpen(), "定位", "在资源管理器中显示") {
+					if _, abs, err := a.activeTargetFile(); err == nil {
+						_ = core.RevealInExplorer(abs)
+					}
+				}
+				if softBtn(c, p, "open-ext", line.ExternalLink(), "打开", "用系统默认程序打开") {
+					if _, abs, err := a.activeTargetFile(); err == nil {
+						_ = core.OpenWithSystem(abs)
+					}
+				}
+			})
+
+			if card.CardKind == core.CardKindPair && card.MotionFile != nil {
+				mode := 0
+				if a.showMotion {
+					mode = 1
+				}
+				if segTabs(c, p, &mode, "静图", "实况视频") {
+					a.showMotion = mode == 1
+					a.loadActiveDetailMedia()
+				}
+			}
+
+			// Preview stage
+			stage := ui.Box(c).FillWidth().Center().Clip().Radius(8).Background(p.bg).Border(1, p.border)
+			if full {
+				stage.Grow(1)
+			} else {
+				stage.Height(290)
+			}
+			fit := ui.Contain
+			if a.fillStage {
+				fit = ui.Cover
+			}
+			stage.Children(func() {
+				if a.player != nil {
+					ui.Video(c, a.player).Fill().Fit(ui.Contain)
+				} else if a.playerErr != "" {
+					ui.Column(c).Center().Gap(10).Padding(16).Children(func() {
+						lineIcon(c, line.VideoOff(), 28, p.danger)
+						ui.Text(c, a.playerErr).FontSize(12).TextColor(p.danger)
+						if softBtn(c, p, "fallback-ext", line.ExternalLink(), "用系统播放器打开", "") {
+							if _, abs, err := a.activeTargetFile(); err == nil {
+								_ = core.OpenWithSystem(abs)
+							}
+						}
+					})
+				} else if a.previewBmp != nil {
+					if ui.Image(c, a.previewBmp).Fill().Fit(fit).Tooltip("点击切换适应/填充").Cursor(ui.CursorPointer).Clicked() {
+						a.fillStage = !a.fillStage
+					}
+				} else if a.previewErr != "" {
+					ui.Text(c, a.previewErr).FontSize(12).TextColor(p.danger).Padding(12)
 				} else {
-					lineIcon(c, line.Copy(), 13, t.Text)
-					ui.Text(c, "复制路径").FontSize(11)
+					ui.Spinner(c)
 				}
-			}).Clicked() {
-				if _, abs, err := a.activeTargetFile(); err == nil {
-					c.WriteClipboard(abs)
-					a.copiedAt = time.Now()
-				}
-			}
-			if ui.Button(c.Key("reveal-exp"), "").Tooltip("在资源管理器中定位").Padding(4, 6).Children(func() {
-				lineIcon(c, line.FolderOpen(), 14, t.Text)
-			}).Clicked() {
-				if _, abs, err := a.activeTargetFile(); err == nil {
-					_ = core.RevealInExplorer(abs)
-				}
-			}
-			if ui.Button(c.Key("open-ext"), "").Tooltip("用系统默认程序打开").Padding(4, 6).Children(func() {
-				lineIcon(c, line.ExternalLink(), 14, t.Text)
-			}).Clicked() {
-				if _, abs, err := a.activeTargetFile(); err == nil {
-					_ = core.OpenWithSystem(abs)
-				}
-			}
-		})
+			})
 
-		if card.CardKind == core.CardKindPair && card.MotionFile != nil {
-			mode := 0
-			if a.showMotion {
-				mode = 1
-			}
-			prev := mode
-			ui.Segmented(c.Key("pair-mode"), &mode, "静图", "实况视频")
-			if mode != prev {
-				a.showMotion = mode == 1
-				a.loadActiveDetailMedia()
-			}
-		}
-
-		// Preview stage
-		stage := ui.Box(c).FillWidth().Center().Clip().Radius(8).Background(t.Background).Border(1, t.Border)
-		if full {
-			stage.Grow(1)
-		} else {
-			stage.Height(290)
-		}
-		fit := ui.Contain
-		if a.fillStage {
-			fit = ui.Cover
-		}
-		stage.Children(func() {
-			if a.player != nil {
-				ui.Video(c, a.player).Fill().Fit(ui.Contain)
-			} else if a.playerErr != "" {
-				ui.Column(c).Center().Gap(8).Padding(12).Children(func() {
-					lineIcon(c, line.VideoOff(), 28, t.Danger)
-					ui.Text(c, a.playerErr).FontSize(12).TextColor(t.Danger)
-					if ui.Button(c.Key("fallback-ext"), "用系统播放器打开").Clicked() {
-						if _, abs, err := a.activeTargetFile(); err == nil {
-							_ = core.OpenWithSystem(abs)
+			// Video controls
+			if a.player != nil && a.player.Duration() > 0 && (a.showMotion || card.Kind == core.KindVideo) {
+				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+					playIc := line.Play()
+					if a.player.Playing() {
+						playIc = line.Pause()
+					}
+					if iconGhostBtn(c, p, "vid-play", playIc, 14, p.text, "播放/暂停 (Space)") {
+						if a.player.Playing() {
+							a.player.Pause()
+						} else {
+							a.player.Play()
 						}
 					}
-				})
-			} else if a.previewBmp != nil {
-				if ui.Image(c, a.previewBmp).Fill().Fit(fit).Tooltip("点击切换适应/填充").Clicked() {
-					a.fillStage = !a.fillStage
-				}
-			} else if a.previewErr != "" {
-				ui.Text(c, a.previewErr).FontSize(12).TextColor(t.Danger).Padding(12)
-			} else {
-				ui.Spinner(c)
-			}
-		})
-
-		// Video controls
-		if a.player != nil && a.player.Duration() > 0 && (a.showMotion || card.Kind == core.KindVideo) {
-			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				if ui.Button(c.Key("vid-play"), "").Tooltip("播放/暂停 (Space)").Padding(4, 6).Children(func() {
-					if a.player.Playing() {
-						lineIcon(c, line.Pause(), 14, t.Text)
-					} else {
-						lineIcon(c, line.Play(), 14, t.Text)
+					pos := a.player.Position().Seconds()
+					dur := a.player.Duration().Seconds()
+					if ui.Slider(c.Key("vid-seek"), &pos, 0, dur).Grow(1).Changed() {
+						a.player.Seek(time.Duration(pos * float64(time.Second)))
 					}
-				}).Clicked() {
-					if a.player.Playing() {
-						a.player.Pause()
-					} else {
-						a.player.Play()
-					}
-				}
-				pos := a.player.Position().Seconds()
-				dur := a.player.Duration().Seconds()
-				if ui.Slider(c.Key("vid-seek"), &pos, 0, dur).Grow(1).Changed() {
-					a.player.Seek(time.Duration(pos * float64(time.Second)))
-				}
-				ui.Textf(c, "%s / %s", formatDur(a.player.Position()), formatDur(a.player.Duration())).FontSize(10).TextColor(t.TextMuted)
-				if ui.Button(c.Key("vid-mute"), "").Tooltip("静音切换").Padding(4, 6).Children(func() {
+					ui.Textf(c, "%s / %s", formatDur(a.player.Position()), formatDur(a.player.Duration())).FontSize(10).TextColor(p.caption)
+					muteIc := line.Volume()
 					if a.player.Muted() {
-						lineIcon(c, line.VolumeX(), 14, t.TextMuted)
-					} else {
-						lineIcon(c, line.Volume(), 14, t.Text)
+						muteIc = line.VolumeX()
 					}
-				}).Clicked() {
-					a.player.SetMuted(!a.player.Muted())
-				}
-			})
-		}
-
-		if full {
-			return
-		}
-
-		ui.Divider(c)
-
-		ui.Scroll(c).Grow(1).Children(func() {
-			ui.Column(c).Gap(6).Children(func() {
-				metaRow(c, t, line.File(), filepath.ToSlash(card.PrimaryFile.RelPath))
-				metaRow(c, t, line.HardDrive(), fmt.Sprintf("%s · %s", strings.ToUpper(card.Kind), formatBytes(card.Size)))
-				metaRow(c, t, line.Clock(), card.DisplayTime)
-
-				if card.Post != nil {
-					ui.Divider(c)
-					author := card.Post.AuthorName
-					if strings.TrimSpace(author) == "" {
-						author = card.Post.AuthorID
+					if iconGhostBtn(c, p, "vid-mute", muteIc, 14, p.textMuted, "静音切换") {
+						a.player.SetMuted(!a.player.Muted())
 					}
-					metaRow(c, t, line.User(), fmt.Sprintf("%s · %s", card.Post.Platform, author))
-					if card.Post.Text != "" {
-						ui.Text(c, card.Post.Text).FontSize(12)
-					}
-					if card.Post.URL != "" {
-						ui.Text(c, card.Post.URL).FontSize(11).TextColor(t.TextMuted)
-					}
-				}
+				})
+			}
 
-				if len(a.detailRcpt) > 0 {
-					ui.Divider(c)
-					ui.Row(c).AlignItems(ui.Center).Gap(4).Children(func() {
-						lineIcon(c, line.Check(), 12, t.Success)
-						ui.Text(c, "外部发布回执").FontSize(12).Bold()
+			if full {
+				return
+			}
+
+			// Metadata panel
+			ui.Scroll(c).Grow(1).Children(func() {
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(8).Background(p.bg).Border(1, p.border).Children(func() {
+						metaRow(c, p, line.File(), filepath.ToSlash(card.PrimaryFile.RelPath))
+						metaRow(c, p, line.HardDrive(), fmt.Sprintf("%s · %s", strings.ToUpper(card.Kind), formatBytes(card.Size)))
+						metaRow(c, p, line.Clock(), card.DisplayTime)
 					})
-					for _, r := range a.detailRcpt {
-						ui.Textf(c, "%s · %s", r.Target, r.State).FontSize(11).TextColor(t.TextMuted)
+
+					if card.Post != nil {
+						ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(8).Background(p.bg).Border(1, p.border).Children(func() {
+							author := card.Post.AuthorName
+							if strings.TrimSpace(author) == "" {
+								author = card.Post.AuthorID
+							}
+							metaRow(c, p, line.User(), fmt.Sprintf("%s · %s", card.Post.Platform, author))
+							if card.Post.Text != "" {
+								ui.Text(c, card.Post.Text).FontSize(12).TextColor(p.text)
+							}
+							if card.Post.URL != "" {
+								ui.Text(c, card.Post.URL).FontSize(11).TextColor(p.caption)
+							}
+						})
 					}
-				}
+
+					if len(a.detailRcpt) > 0 {
+						ui.Column(c).FillWidth().Padding(10, 12).Gap(5).Radius(8).Background(p.bg).Border(1, p.border).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+								lineIcon(c, line.Check(), 12, p.success)
+								ui.Text(c, "外部发布回执").FontSize(12).FontWeight(500).TextColor(p.text)
+							})
+							for _, r := range a.detailRcpt {
+								ui.Textf(c, "%s · %s", r.Target, r.State).FontSize(11).TextColor(p.textMuted)
+							}
+						})
+					}
+				})
 			})
 		})
-	})
-}
-
-func metaRow(c *ui.Context, t *ui.Theme, ic *line.Icon, val string) {
-	ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-		lineIcon(c, ic, 12, t.TextMuted)
-		ui.Text(c, val).FontSize(11).TextColor(t.TextMuted).Grow(1)
 	})
 }
 
@@ -1488,7 +1509,7 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		app.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:   "独立媒体库",
+			Title:   "媒体库",
 			Width:   1280,
 			Height:  820,
 			Content: ui.View(app.view),
