@@ -350,6 +350,7 @@ func (s *IndexStore) commitFolder(
 		}
 	}
 
+	postDeleted := false
 	if parsed != nil {
 		warnJSON, _ := json.Marshal(parsed.Post.Warnings)
 		if _, err = tx.ExecContext(ctx, `
@@ -376,7 +377,22 @@ func (s *IndexStore) commitFolder(
 			return 0, 0, 0, 0, err
 		}
 	} else {
-		_, _ = tx.ExecContext(ctx, `DELETE FROM posts WHERE rel_dir = ?`, relPath)
+		if res, derr := tx.ExecContext(ctx, `DELETE FROM posts WHERE rel_dir = ?`, relPath); derr == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				postDeleted = true
+			}
+		}
+	}
+
+	changed := added > 0 || updated > 0 || removed > 0 || postDeleted
+	var existingCardCount int
+	_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM cards WHERE folder_path = ?`, relPath).Scan(&existingCardCount)
+	if !changed && parsed == nil && existingCardCount == len(files) {
+		revision = s.getRevisionTx(ctx, tx)
+		if err = tx.Commit(); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		return 0, 0, 0, revision, nil
 	}
 
 	// Rebuild cards for this folder only (never affects sibling folders).

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	thumbAlgoVersion   = "v1"
+	thumbAlgoVersion   = "v2"
 	maxDecodePixels    = 80_000_000 // Guard against huge decompression bombs
 	DefaultThumbSize   = 320
 	DefaultPreviewSize = 1600
@@ -40,9 +40,9 @@ func (tc *ThumbCache) PathFor(fileID, version string, maxEdge int) string {
 	return filepath.Join(tc.rootDir, key[:2], key+".jpg")
 }
 
-// GetOrCreate returns the cached JPEG thumbnail path for a local image/GIF file.
-// Uses bounded header inspection before full decode and atomic temp-file publish.
-func (tc *ThumbCache) GetOrCreate(absSource, fileID, version string, maxEdge int) (string, error) {
+// GetOrCreate returns the cached JPEG thumbnail path for an image, GIF, or video file.
+// Uses bounded header inspection, negative caching (.failed), and atomic temp-file publish.
+func (tc *ThumbCache) GetOrCreate(absSource, fileID, version, kind string, maxEdge int) (string, error) {
 	if maxEdge <= 0 {
 		maxEdge = DefaultThumbSize
 	}
@@ -50,28 +50,23 @@ func (tc *ThumbCache) GetOrCreate(absSource, fileID, version string, maxEdge int
 	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
 		return dst, nil
 	}
-
-	// Inspect dimensions before allocating full pixel buffer.
-	cfgFile, err := os.Open(absSource)
-	if err != nil {
-		return "", err
-	}
-	cfg, _, cfgErr := image.DecodeConfig(cfgFile)
-	_ = cfgFile.Close()
-	if cfgErr != nil {
-		return "", cfgErr
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxDecodePixels {
-		return "", NewError(ErrCodePathInvalid, ExitInternal, false, "skip_preview", "图片尺寸超出安全解码预算", nil)
+	failedMarker := dst + ".failed"
+	if _, err := os.Stat(failedMarker); err == nil {
+		return "", NewError(ErrCodePathInvalid, ExitInternal, false, "skip_thumb", "该文件缩略图先前生成失败", nil)
 	}
 
-	srcFile, err := os.Open(absSource)
-	if err != nil {
-		return "", err
+	var (
+		img image.Image
+		err error
+	)
+	if kind == KindVideo {
+		img, err = extractVideoThumb(absSource, maxEdge)
+	} else {
+		img, err = decodeImageBounded(absSource)
 	}
-	img, _, err := image.Decode(srcFile)
-	_ = srcFile.Close()
 	if err != nil {
+		_ = os.MkdirAll(filepath.Dir(dst), 0o700)
+		_ = os.WriteFile(failedMarker, []byte("1"), 0o600)
 		return "", err
 	}
 
@@ -100,7 +95,38 @@ func (tc *ThumbCache) GetOrCreate(absSource, fileID, version string, maxEdge int
 		}
 		return "", err
 	}
+	_ = os.Remove(failedMarker)
 	return dst, nil
+}
+
+// ClearFailed removes a negative cache marker so the user can retry a broken item manually.
+func (tc *ThumbCache) ClearFailed(fileID, version string, maxEdge int) {
+	if maxEdge <= 0 {
+		maxEdge = DefaultThumbSize
+	}
+	_ = os.Remove(tc.PathFor(fileID, version, maxEdge) + ".failed")
+}
+
+func decodeImageBounded(absSource string) (image.Image, error) {
+	cfgFile, err := os.Open(absSource)
+	if err != nil {
+		return nil, err
+	}
+	cfg, _, cfgErr := image.DecodeConfig(cfgFile)
+	_ = cfgFile.Close()
+	if cfgErr != nil {
+		return nil, cfgErr
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxDecodePixels {
+		return nil, NewError(ErrCodePathInvalid, ExitInternal, false, "skip_preview", "图片尺寸超出安全解码预算", nil)
+	}
+	srcFile, err := os.Open(absSource)
+	if err != nil {
+		return nil, err
+	}
+	defer srcFile.Close()
+	img, _, err := image.Decode(srcFile)
+	return img, err
 }
 
 func resizeFit(src image.Image, maxEdge int) image.Image {

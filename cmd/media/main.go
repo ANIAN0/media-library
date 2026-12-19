@@ -73,7 +73,7 @@ func printUsage() {
   library forget <libraryId> [--json]
   open <root> [--select <rel>] [--json]
   index <rootOrLibraryId> [--scope <rel>] [--rebuild] [--json]
-  search <keyword> --library <idOrPath> [--type image|gif|video] [--scope <rel>] [--from <time>] [--to <time>] [--order asc|desc] [--limit 80] [--cursor <tok>] [--json]
+  search <keyword> --library <idOrPath> [--type image|gif|video] [--author <id>] [--scope <rel>] [--from <time>] [--to <time>] [--sort time|name|size] [--order asc|desc] [--limit 80] [--cursor <tok>] [--json]
   info <relFile> --library <idOrPath> [--sha256] [--json]
   status --library <idOrPath> [--json]
   receipt list [--library <id>] [--rel <rel>] [--target <target>] [--limit 100] [--json]`)
@@ -224,10 +224,12 @@ func handleSearch(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	library := fs.String("library", "", "library id or root path")
+	author := fs.String("author", "", "filter by post authorId")
 	kind := fs.String("type", "", "image | gif | video")
 	scope := fs.String("scope", "", "relative directory subtree")
 	from := fs.String("from", "", "start time")
 	to := fs.String("to", "", "end time")
+	sortBy := fs.String("sort", "time", "time | name | size")
 	order := fs.String("order", "desc", "desc | asc")
 	limit := fs.Int("limit", 80, "page size (max 160)")
 	cursor := fs.String("cursor", "", "pagination cursor")
@@ -258,10 +260,12 @@ func handleSearch(ctx context.Context, args []string) int {
 
 	res, err := idx.QueryCards(ctx, core.QueryParams{
 		ScopeRel: *scope,
+		AuthorID: *author,
 		Keyword:  kw,
 		Kind:     *kind,
 		FromTime: *from,
 		ToTime:   *to,
+		SortBy:   *sortBy,
 		Order:    *order,
 		Limit:    *limit,
 		Cursor:   *cursor,

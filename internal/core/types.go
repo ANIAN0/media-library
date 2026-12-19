@@ -95,16 +95,35 @@ type CardDetail struct {
 	Receipts []ExportReceipt `json:"receipts,omitempty"`
 }
 
-// QueryParams configures folder, type, keyword, time, and cursor pagination queries.
+// AuthorSummary summarizes a discovered author inside a library from post.json manifests.
+type AuthorSummary struct {
+	Platform   string `json:"platform"`
+	AuthorID   string `json:"authorId"`
+	AuthorName string `json:"authorName"`
+	PostCount  int    `json:"postCount"`
+}
+
+// QueryParams configures folder, author, type, keyword, time, sort, and cursor pagination queries.
 type QueryParams struct {
 	ScopeRel string `json:"scopeRel,omitempty"`
+	AuthorID string `json:"authorId,omitempty"`
 	Keyword  string `json:"keyword,omitempty"`
-	Kind     string `json:"kind,omitempty"` // "", image, gif, video
+	Kind     string `json:"kind,omitempty"`   // "", image, gif, video
 	FromTime string `json:"fromTime,omitempty"`
 	ToTime   string `json:"toTime,omitempty"`
-	Order    string `json:"order,omitempty"` // desc (default), asc
+	SortBy   string `json:"sortBy,omitempty"` // time (default), name, size
+	Order    string `json:"order,omitempty"`  // desc (default), asc
 	Limit    int    `json:"limit,omitempty"`
 	Cursor   string `json:"cursor,omitempty"`
+}
+
+// AppPrefs stores lightweight UI preferences in state.sqlite (survives cache rebuilds).
+type AppPrefs struct {
+	LastLibraryID string `json:"lastLibraryId,omitempty"`
+	LastScopeRel  string `json:"lastScopeRel,omitempty"`
+	LastSortBy    string `json:"lastSortBy,omitempty"`
+	LastOrder     string `json:"lastOrder,omitempty"`
+	LastTypeTab   int    `json:"lastTypeTab,omitempty"`
 }
 
 // QueryResult returns a page of cards and index coverage metadata.

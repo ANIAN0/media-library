@@ -8,9 +8,9 @@
 
 ## 目录结构
 
-- `internal/core`：路径边界、库登记、`post.json` v1 解析、增量扫描、SQLite 索引、游标查询、缩略图缓存、通用回执、`media-desktop.exe` 启动器
+- `internal/core`：路径边界、库登记、`post.json` v1 解析、增量扫描（零变更不递增 revision）、SQLite 索引、游标查询（作者/类型/关键词/排序）、缩略图缓存（含 Windows `IShellItemImageFactory` 视频封面与 `.failed` 负缓存）、按需目录监听（`fsnotify`）、通用回执、`media-desktop.exe` 启动器与资源管理器定位
 - `cmd/media`：CLI 入口（`--json`、统一信封与退出码）
-- `cmd/media-desktop`：MyGo Native UI 桌面端（虚拟网格、异步缩略图、图片/GIF/视频硬件播放、实况配对切换）
+- `cmd/media-desktop`：MyGo Native UI 桌面端（免安装便携单二进制、Kubai Icons 原生图标、异步查询、独立图片/视频缩略图队列、图片/GIF/视频硬件播放、大图模式、方向键切项、实况配对切换、记忆上次打开状态）
 
 ## 构建
 
@@ -27,7 +27,7 @@ go build -ldflags "-H=windowsgui" -o bin/media-desktop.exe ./cmd/media-desktop
 - `media library forget <libraryId> [--json]`
 - `media open <root> [--select <rel>] [--json]`
 - `media index <rootOrLibraryId> [--scope <rel>] [--rebuild] [--json]`
-- `media search <keyword> --library <idOrPath> [--type image|gif|video] [--scope <rel>] [--limit 80] [--cursor <tok>] [--json]`
+- `media search <keyword> --library <idOrPath> [--type image|gif|video] [--author <id>] [--scope <rel>] [--sort time|name|size] [--order asc|desc] [--limit 80] [--cursor <tok>] [--json]`
 - `media info <relFile> --library <idOrPath> [--sha256] [--json]`
 - `media status --library <idOrPath> [--json]`
 - `media receipt list [--library <id>] [--rel <rel>] [--target <target>] [--limit 100] [--json]`

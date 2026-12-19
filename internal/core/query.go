@@ -11,12 +11,25 @@ import (
 )
 
 type queryCursor struct {
-	SortTime int64  `json:"t"`
+	SortBy   string `json:"b"`
+	SortTime int64  `json:"t,omitempty"`
+	SortSize int64  `json:"s,omitempty"`
+	SortName string `json:"n,omitempty"`
 	ID       string `json:"i"`
 }
 
-func encodeCursor(sortTime int64, id string) string {
-	b, _ := json.Marshal(queryCursor{SortTime: sortTime, ID: id})
+func encodeCursor(sortBy string, c Card) string {
+	qc := queryCursor{SortBy: sortBy, ID: c.ID}
+	switch sortBy {
+	case "name":
+		qc.SortName = c.Title
+	case "size":
+		qc.SortSize = c.Size
+	default:
+		qc.SortBy = "time"
+		qc.SortTime = c.SortTime
+	}
+	b, _ := json.Marshal(qc)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
@@ -31,6 +44,9 @@ func decodeCursor(raw string) (*queryCursor, error) {
 	var c queryCursor
 	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, NewError(ErrCodeInvalidArgument, ExitInvalidArgument, false, "restart_query", "分页游标解析失败", err)
+	}
+	if c.SortBy == "" {
+		c.SortBy = "time"
 	}
 	return &c, nil
 }
@@ -63,6 +79,34 @@ func (s *IndexStore) ListFolders(ctx context.Context, parentRel string) ([]Folde
 	return out, rows.Err()
 }
 
+// ListAuthors returns authors found in indexed post.json manifests ordered by post count.
+func (s *IndexStore) ListAuthors(ctx context.Context, limit int) ([]AuthorSummary, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT platform, author_id, MAX(author_name), COUNT(*) AS cnt
+		FROM posts
+		WHERE author_id != ''
+		GROUP BY platform, author_id
+		ORDER BY cnt DESC, author_id ASC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuthorSummary
+	for rows.Next() {
+		var a AuthorSummary
+		if err := rows.Scan(&a.Platform, &a.AuthorID, &a.AuthorName, &a.PostCount); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 // QueryCards performs keyset-paginated card queries over the existing index.
 // Never touches disk files or triggers scans.
 func (s *IndexStore) QueryCards(ctx context.Context, p QueryParams) (QueryResult, error) {
@@ -72,6 +116,10 @@ func (s *IndexStore) QueryCards(ctx context.Context, p QueryParams) (QueryResult
 	}
 	if limit > 160 {
 		limit = 160
+	}
+	sortBy := strings.ToLower(strings.TrimSpace(p.SortBy))
+	if sortBy != "name" && sortBy != "size" {
+		sortBy = "time"
 	}
 	order := strings.ToLower(strings.TrimSpace(p.Order))
 	if order != "asc" {
@@ -85,6 +133,9 @@ func (s *IndexStore) QueryCards(ctx context.Context, p QueryParams) (QueryResult
 	if err != nil {
 		return QueryResult{}, err
 	}
+	if cursor != nil && cursor.SortBy != sortBy {
+		cursor = nil
+	}
 
 	var where []string
 	var args []any
@@ -93,6 +144,10 @@ func (s *IndexStore) QueryCards(ctx context.Context, p QueryParams) (QueryResult
 		where = append(where, "(c.folder_path = ? OR c.folder_path LIKE ? ESCAPE '\\')")
 		escaped := escapeLike(scopeRel)
 		args = append(args, scopeRel, escaped+"/%")
+	}
+	if author := strings.TrimSpace(p.AuthorID); author != "" {
+		where = append(where, "p.author_id = ?")
+		args = append(args, author)
 	}
 	if kind := strings.ToLower(strings.TrimSpace(p.Kind)); kind != "" {
 		where = append(where, "c.kind = ?")
@@ -114,22 +169,42 @@ func (s *IndexStore) QueryCards(ctx context.Context, p QueryParams) (QueryResult
 			args = append(args, t.UnixNano())
 		}
 	}
-	if cursor != nil {
-		if order == "desc" {
-			where = append(where, "(c.sort_time < ? OR (c.sort_time = ? AND c.id < ?))")
-		} else {
-			where = append(where, "(c.sort_time > ? OR (c.sort_time = ? AND c.id > ?))")
+
+	cmp := "<"
+	orderSQL := "DESC"
+	if order == "asc" {
+		cmp = ">"
+		orderSQL = "ASC"
+	}
+
+	var sortCol, orderClause string
+	switch sortBy {
+	case "name":
+		sortCol = "c.title COLLATE NOCASE"
+		orderClause = sortCol + " " + orderSQL + ", c.id " + orderSQL
+		if cursor != nil {
+			where = append(where, "(c.title COLLATE NOCASE "+cmp+" ? OR (c.title COLLATE NOCASE = ? AND c.id "+cmp+" ?))")
+			args = append(args, cursor.SortName, cursor.SortName, cursor.ID)
 		}
-		args = append(args, cursor.SortTime, cursor.SortTime, cursor.ID)
+	case "size":
+		sortCol = "c.size"
+		orderClause = sortCol + " " + orderSQL + ", c.id " + orderSQL
+		if cursor != nil {
+			where = append(where, "(c.size "+cmp+" ? OR (c.size = ? AND c.id "+cmp+" ?))")
+			args = append(args, cursor.SortSize, cursor.SortSize, cursor.ID)
+		}
+	default:
+		sortCol = "c.sort_time"
+		orderClause = sortCol + " " + orderSQL + ", c.id " + orderSQL
+		if cursor != nil {
+			where = append(where, "(c.sort_time "+cmp+" ? OR (c.sort_time = ? AND c.id "+cmp+" ?))")
+			args = append(args, cursor.SortTime, cursor.SortTime, cursor.ID)
+		}
 	}
 
 	whereSQL := ""
 	if len(where) > 0 {
 		whereSQL = "WHERE " + strings.Join(where, " AND ")
-	}
-	orderSQL := "DESC"
-	if order == "asc" {
-		orderSQL = "ASC"
 	}
 
 	query := `
@@ -148,7 +223,7 @@ JOIN files f ON f.rel_path = c.primary_rel
 LEFT JOIN files m ON c.motion_rel != '' AND m.rel_path = c.motion_rel
 LEFT JOIN posts p ON c.post_rel_dir != '' AND p.rel_dir = c.post_rel_dir
 ` + whereSQL + `
-ORDER BY c.sort_time ` + orderSQL + `, c.id ` + orderSQL + `
+ORDER BY ` + orderClause + `
 LIMIT ?`
 
 	args = append(args, limit+1)
@@ -174,7 +249,7 @@ LIMIT ?`
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[len(items)-1]
-		nextCursor = encodeCursor(last.SortTime, last.ID)
+		nextCursor = encodeCursor(sortBy, last)
 	}
 
 	var revStr, lastIdx string

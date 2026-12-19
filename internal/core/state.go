@@ -217,6 +217,23 @@ func (s *StateStore) ForgetLibrary(ctx context.Context, libraryID string) error 
 	return nil
 }
 
+// GetPref reads a small persisted UI preference from the meta table.
+func (s *StateStore) GetPref(ctx context.Context, key string) string {
+	var val string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, "pref:"+key).Scan(&val); err != nil {
+		return ""
+	}
+	return val
+}
+
+// SetPref saves a small persisted UI preference into the meta table.
+func (s *StateStore) SetPref(ctx context.Context, key, value string) {
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO meta(key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`, "pref:"+key, value)
+}
+
 func probeRootState(root string) string {
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() || isReparsePoint(info) {
