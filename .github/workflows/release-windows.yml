@@ -1,0 +1,55 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build and package Windows x64 binaries
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          $commit = (git rev-parse --short=12 HEAD).Trim()
+          $pkg = "media-library-$version-windows-amd64"
+          $outDir = "dist/$pkg"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $ldBase = "-s -w -X github.com/ANIAN0/media-library/internal/core.AppVersion=$version -X github.com/ANIAN0/media-library/internal/core.Commit=$commit"
+          go build -trimpath -ldflags "$ldBase" -o "$outDir/media.exe" ./cmd/media
+          go build -trimpath -ldflags "-H=windowsgui $ldBase" -o "$outDir/media-desktop.exe" ./cmd/media-desktop
+          Copy-Item README.md "$outDir/README.md"
+
+          $zip = "dist/$pkg.zip"
+          Compress-Archive -Path "$outDir/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $pkg.zip" | Set-Content -Path "dist/$pkg.zip.sha256" -Encoding ascii
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          $pkg = "media-library-$version-windows-amd64"
+          gh release create $version "dist/$pkg.zip" "dist/$pkg.zip.sha256" --title $version --generate-notes

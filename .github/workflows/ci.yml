@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build CLI and desktop
+        shell: pwsh
+        run: |
+          $commit = (git rev-parse --short=12 HEAD).Trim()
+          $ldBase = "-X github.com/ANIAN0/media-library/internal/core.Commit=$commit"
+          go build -trimpath -ldflags "$ldBase" -o bin/media.exe ./cmd/media
+          go build -trimpath -ldflags "-H=windowsgui $ldBase" -o bin/media-desktop.exe ./cmd/media-desktop

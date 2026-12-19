@@ -1,0 +1,16 @@
+# Binaries and build outputs
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local dev data
+/.dev/
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
