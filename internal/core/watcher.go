@@ -14,6 +14,7 @@ import (
 // RootWatcher watches a library root on demand while opened in the desktop UI.
 // Batches noisy filesystem events (300ms debounce) and reports dirty relative folders.
 type RootWatcher struct {
+	watched  map[string]string
 	rootPath string
 	ignored  string
 	watcher  *fsnotify.Watcher
@@ -21,6 +22,8 @@ type RootWatcher struct {
 	once     sync.Once
 	wg       sync.WaitGroup
 }
+
+const maxWatchedDirs = 4096
 
 // StartRootWatcher attaches an on-demand watcher for lib.RootPath.
 // Caller must invoke Close() when switching libraries or closing the window.
@@ -31,8 +34,7 @@ func StartRootWatcher(ctx context.Context, rootPath string, onDirty func(relDirs
 	}
 	cleanRoot := filepath.Clean(rootPath)
 	// Walk existing subdirectories up to a safe cap so we never stall startup on huge trees.
-	const maxWatchedDirs = 4096
-	watched := 0
+	watched := make(map[string]string)
 	incomplete := false
 	_ = filepath.WalkDir(cleanRoot, func(p string, d os.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
@@ -48,7 +50,7 @@ func StartRootWatcher(ctx context.Context, rootPath string, onDirty func(relDirs
 		if (ShouldIgnoreEntry(d.Name()) || CanonicalRootKey(p) == CanonicalRootKey(dataDir)) && p != cleanRoot {
 			return filepath.SkipDir
 		}
-		if watched >= maxWatchedDirs {
+		if len(watched) >= maxWatchedDirs {
 			incomplete = true
 			return filepath.SkipAll
 		}
@@ -56,7 +58,7 @@ func StartRootWatcher(ctx context.Context, rootPath string, onDirty func(relDirs
 			return filepath.SkipDir
 		}
 		if err := w.Add(p); err == nil {
-			watched++
+			watched[CanonicalRootKey(p)] = p
 		} else {
 			incomplete = true
 		}
@@ -65,8 +67,8 @@ func StartRootWatcher(ctx context.Context, rootPath string, onDirty func(relDirs
 
 	rw := &RootWatcher{
 		rootPath: cleanRoot, ignored: CanonicalRootKey(dataDir),
-		watcher: w,
-		stopCh:  make(chan struct{}),
+		watcher: w, watched: watched,
+		stopCh: make(chan struct{}),
 	}
 	rw.wg.Add(1)
 	go rw.loop(ctx, onDirty, incomplete)
@@ -145,13 +147,30 @@ func (rw *RootWatcher) loop(ctx context.Context, onDirty func(relDirs []string),
 			if ShouldIgnoreEntry(base) {
 				continue
 			}
+			// Release the whole subtree on rename or removal, including children
+			// whose individual events may never arrive.
+			key := CanonicalRootKey(ev.Name)
+			if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+				if _, ok := rw.watched[key]; ok {
+					for dir := range rw.watched {
+						if dir == key || strings.HasPrefix(dir, key+"/") {
+							_ = rw.watcher.Remove(rw.watched[dir])
+							delete(rw.watched, dir)
+						}
+					}
+					if key == CanonicalRootKey(rw.rootPath) {
+						enableFallback()
+					}
+				}
+			}
 			// Watch newly created subdirectories on the fly.
 			if ev.Op&fsnotify.Create != 0 {
 				if info, err := os.Lstat(ev.Name); err == nil && info.IsDir() && !isReparsePoint(info) {
 					// Moved-in trees can already contain nested directories.
-					if err = rw.watcher.Add(ev.Name); err != nil {
+					if len(rw.watched) >= maxWatchedDirs || rw.watcher.Add(ev.Name) != nil {
 						enableFallback()
 					} else {
+						rw.watched[key] = ev.Name
 						entries, e := os.ReadDir(ev.Name)
 						if e != nil {
 							enableFallback()

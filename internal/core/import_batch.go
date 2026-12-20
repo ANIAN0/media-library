@@ -40,17 +40,9 @@ func (s *Service) Import(ctx context.Context, req ImportRequest) ([]AssetResult,
 		return nil, e
 	}
 	defer idx.Close()
-	dir, e := lib.CheckedPath(scope)
+	dir, e := s.importDirectory(lib, scope)
 	if e != nil {
 		return nil, e
-	}
-	if strings.HasPrefix(CanonicalRootKey(dir)+"/", CanonicalRootKey(s.DataDir)+"/") {
-		return nil, invalid("不能导入到媒体库私有缓存")
-	}
-	for _, part := range strings.Split(scope, "/") {
-		if ShouldIgnoreEntry(part) {
-			return nil, invalid("目标目录不在索引范围内")
-		}
 	}
 	lock, e := lease(ctx, LibraryCacheDir(s.DataDir, lib.ID), "import", true)
 	if e != nil {
@@ -59,6 +51,9 @@ func (s *Service) Import(ctx context.Context, req ImportRequest) ([]AssetResult,
 	defer lock.Close()
 	dest, e := os.OpenRoot(dir)
 	if e != nil {
+		if os.IsNotExist(e) {
+			return nil, NewError(ErrCodeNotFound, ExitPathOrRegistry, false, "check_directory", "导入目录不存在，请先创建："+scope, e)
+		}
 		return nil, e
 	}
 	defer dest.Close()

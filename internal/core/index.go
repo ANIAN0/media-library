@@ -191,31 +191,28 @@ func (s *IndexStore) Status(ctx context.Context, lib Library) (IndexStatus, erro
 		LibraryID:          lib.ID,
 		RootPath:           lib.RootPath,
 		RootState:          lib.State,
-		IndexReady:         true,
 		IndexFormatVersion: IndexFormatVersion,
 	}
-	var revStr string
-	if err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'revision'`).Scan(&revStr); err == nil {
-		st.Revision, _ = strconv.ParseInt(revStr, 10, 64)
+	err := s.db.QueryRowContext(ctx, "SELECT r.value,t.value,(SELECT COUNT(*) FROM files),(SELECT COUNT(*) FROM cards),(SELECT COUNT(*) FROM posts) FROM meta r, meta t WHERE r.key='revision' AND t.key='last_indexed_at'").Scan(&st.Revision, &st.LastIndexedAt, &st.FileCount, &st.CardCount, &st.PostCount)
+	if err != nil {
+		return IndexStatus{}, NewError(ErrCodeInternal, ExitInternal, true, "retry", "无法读取索引状态，请重试，持续失败时重建索引", err)
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'last_indexed_at'`).Scan(&st.LastIndexedAt)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM files`).Scan(&st.FileCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cards`).Scan(&st.CardCount)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts`).Scan(&st.PostCount)
+	st.IndexReady = st.LastIndexedAt != "" || st.Revision > 0
 	return st, nil
 }
 
-func (s *IndexStore) getRevisionTx(ctx context.Context, tx *sql.Tx) int64 {
-	var raw string
-	if err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'revision'`).Scan(&raw); err != nil {
-		return 0
-	}
-	v, _ := strconv.ParseInt(raw, 10, 64)
-	return v
+func (s *IndexStore) getRevisionTx(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var rev int64
+	err := tx.QueryRowContext(ctx, "SELECT value FROM meta WHERE key = 'revision'").Scan(&rev)
+	return rev, err
 }
 
 func (s *IndexStore) bumpRevisionTx(ctx context.Context, tx *sql.Tx, finishedAt string) (int64, error) {
-	rev := s.getRevisionTx(ctx, tx) + 1
+	rev, err := s.getRevisionTx(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	rev++
 	if _, err := tx.ExecContext(ctx, `UPDATE meta SET value = ? WHERE key = 'revision'`, strconv.FormatInt(rev, 10)); err != nil {
 		return 0, err
 	}

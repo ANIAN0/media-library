@@ -431,6 +431,12 @@ func handleStatus(ctx context.Context, args []string) int {
 
 	lib, idx, err := svc.OpenIndex(ctx, *library, false)
 	if err != nil {
+		if lib.ID != "" && core.AsError(err).Code == core.ErrCodeIndexNotReady {
+			return emitOK("status", *asJSON, core.IndexStatus{
+				LibraryID: lib.ID, RootPath: lib.RootPath, RootState: lib.State,
+				IndexReady: false, IndexFormatVersion: core.IndexFormatVersion,
+			}, nil)
+		}
 		return emitErr("status", *asJSON, err)
 	}
 	defer idx.Close()

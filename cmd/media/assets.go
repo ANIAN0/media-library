@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/ANIAN0/media-library/internal/core"
 )
@@ -70,10 +72,22 @@ func handlePick(ctx context.Context, args []string) int {
 	scope := fs.String("scope", "", "initial folder")
 	kind := fs.String("type", "", "image | gif | video")
 	collection := fs.String("collection", "", "smart collection id")
+	only := fs.Bool("only-library", false, "restrict selection to the initial library")
+	formats := fs.String("formats", "", "comma-separated allowed image formats")
 	many := fs.Bool("multiple", false, "allow multiple selections")
 	n := fs.Int("max", 0, "maximum number of files")
 	if fs.Parse(args) != nil || fs.NArg() != 0 || *n < 0 || *n > 256 || !*many && *n > 1 || *kind != "" && *kind != "image" && *kind != "video" && *kind != "gif" {
 		return bad("pick", *j, "无效的类型或选择数量", nil)
+	}
+	if *only && *library == "" {
+		return bad("pick", *j, "限制选图范围时需要指定媒体库", nil)
+	}
+	if *formats != "" {
+		for _, format := range strings.Split(*formats, ",") {
+			if *kind != "image" || !slices.Contains([]string{"jpeg", "png", "webp", "bmp"}, format) {
+				return bad("pick", *j, "无效的选图格式", nil)
+			}
+		}
 	}
 	if *n == 0 {
 		*n = 1
@@ -119,7 +133,14 @@ func handlePick(ctx context.Context, args []string) int {
 	if e != nil {
 		return emitErr("pick", *j, e)
 	}
-	output, e := exec.CommandContext(ctx, exe, "--collection="+*collection, "--pick", "--root", lib.RootPath, "--select", *scope, "--type", *kind, "--max", strconv.Itoa(*n)).Output()
+	pickArgs := []string{"--collection=" + *collection, "--pick", "--root", lib.RootPath, "--select", *scope, "--type", *kind, "--max", strconv.Itoa(*n)}
+	if *only {
+		pickArgs = append(pickArgs, "--allowed-library="+lib.ID)
+	}
+	if *formats != "" {
+		pickArgs = append(pickArgs, "--formats="+*formats)
+	}
+	output, e := exec.CommandContext(ctx, exe, pickArgs...).Output()
 	if ctx.Err() != nil {
 		return emitErr("pick", *j, ctx.Err())
 	}
@@ -130,12 +151,17 @@ func handlePick(ctx context.Context, args []string) int {
 	if e = json.Unmarshal(output, &selection); e != nil || len(selection) > *n {
 		return emitErr("pick", *j, core.NewError(core.ErrCodeInternal, core.ExitInternal, false, "check_desktop", "选择器响应无效", e))
 	}
+	for _, selected := range selection {
+		if *only && selected.LibraryID != lib.ID {
+			return bad("pick", *j, "请选择指定媒体库中的文件", nil)
+		}
+	}
 	items := svc.Batch(ctx, "resolve", selection, 0)
 	for _, item := range items {
 		if item.Error != nil {
 			return emitErr("pick", *j, item.Error)
 		}
-		if item.Status != "available" || *kind != "" && item.Kind != *kind {
+		if item.Status != "available" || *kind != "" && item.Kind != *kind || *formats != "" && !slices.Contains(strings.Split(*formats, ","), strings.TrimPrefix(item.MIME, "image/")) {
 			return emitErr("pick", *j, core.NewError(core.ErrCodePathInvalid, core.ExitPathOrRegistry, true, "retry", "所选文件已变化，请重新选择", nil))
 		}
 	}

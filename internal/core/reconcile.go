@@ -51,7 +51,10 @@ func (s *IndexStore) finishPlain(ctx context.Context, lib Library, id, parent, r
 			return 0, 0, err
 		}
 	}
-	rev := s.getRevisionTx(ctx, tx)
+	rev, err := s.getRevisionTx(ctx, tx)
+	if err != nil {
+		return 0, 0, err
+	}
 	if len(gone) > 0 {
 		if _, err = lib.CheckedPath(rel); err != nil {
 			return 0, 0, err

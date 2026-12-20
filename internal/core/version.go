@@ -28,7 +28,7 @@ type VersionInfo struct {
 // GetVersionInfo returns the current version metadata without touching disk.
 func GetVersionInfo() VersionInfo {
 	return VersionInfo{
-		Capabilities:       []string{"search", "info", "open", "index", "postLookup", "windowReuse", "resolve", "thumbnail", "locate", "pick", "import", "mediaId", "tags", "tagGroups", "metadata", "query", "smartCollections", "undo", "summary", "catalogPages", "usageByLibrary", "relink"},
+		Capabilities:       []string{"search", "info", "open", "index", "postLookup", "windowReuse", "resolve", "thumbnail", "locate", "locateSize", "pick", "pickFilters", "import", "mediaId", "tags", "tagGroups", "metadata", "query", "smartCollections", "undo", "summary", "catalogPages", "usageByLibrary", "relink"},
 		AppVersion:         AppVersion,
 		Commit:             Commit,
 		CoreVersion:        CoreVersion,

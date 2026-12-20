@@ -29,7 +29,7 @@ go build -ldflags "-H=windowsgui" -o bin/media-desktop.exe ./cmd/media-desktop
 - `media index <rootOrLibraryId> [--scope <rel>] [--rebuild] [--json]`
 - `media search <keyword> --library <idOrPath> [--type image|gif|video] [--platform <code>] [--author <id>] [--scope <rel>] [--sort time|name|size] [--order asc|desc] [--limit 80] [--cursor <tok>] [--json]`
 - `media info <relFile> --library <idOrPath> [--sha256] [--json]`
-- `media status --library <idOrPath> [--json]`
+- `media status --library <idOrPath> [--json]`。已登记但尚无索引时返回实际 `rootState` 和 `indexReady=false`。目录身份变化或读取出错时返回错误。
 - `media receipt list [--library <id>] [--rel <rel>] [--target <target>] [--limit 100] [--json]`
 
 ## 运行和恢复
@@ -75,7 +75,7 @@ media open --library <libraryId> --platform weibo --post-id <postId> --asset-id 
 
 - `resolve` 成功项含 `libraryId, fileRef, relPath, sha256, path, mime, kind, size, version` 和可读取的图片宽高。`info <rel> --library <id> --sha256 --json` 的 `matchedFile` 也带引用。搜索不计算摘要，首次选定时再解析。保存原样的 `fileRef`、库 ID、当前相对路径及摘要。业务主键由调用方维护。
 - `thumbnail` 返回缓存文件的 `path` 和 `mime`，最长边默认 320，最大 4096。支持图片、GIF 和视频封面。列表优先传相对路径和可选 `version`，复用桌面缓存。带引用或摘要时额外校验内容。路径仅供本机后端读取，浏览器通过工作台自己的接口取文件。缓存清理后可重新请求。
-- `locate` 的每项传 `libraryId` 和 `fileRef` 或 64 位十六进制 `sha256`。仅有摘要时会读取库内已索引文件，同库多个摘要合并查找。引用可按文件大小缩小范围。索引范围以最近扫描为准。
+- `locate` 的每项传 `libraryId` 和 `fileRef` 或 64 位十六进制 `sha256`。仅有摘要时会读取库内已索引文件，同库多个摘要合并查找。支持 `locateSize` 时，按摘要查找可附带非负整数字节数 `size`，只校验同等大小的文件。引用可按文件大小缩小范围。索引范围以最近扫描为准。
 - `data.items` 与输入顺序一致。仅 `available` 和 `moved` 可直接使用。Windows 上原路径消失后，唯一候选的文件系统身份与内容均吻合才自动认定移动。其他平台使用保守的路径身份。遇到 `modified`、`ambiguous`（附相对路径 `candidates`）、`missing`、`offline` 或 `error`（附 `error.code`）时保留原关联。确认新文件后用其路径重新解析。批量命令退出 0 表示请求已处理，调用方必须检查每项状态。请求级错误仍走顶层错误信封。
 
 ### 原生选择器
@@ -84,7 +84,7 @@ media open --library <libraryId> --platform weibo --post-id <postId> --asset-id 
 media pick --library <libraryId> --scope 照片 --multiple --max 8 --type image --json
 ```
 
-所有选择参数可省略。默认单选，优先打开最近使用的在线库。可限制 `image|gif|video`，多选最多 256 项。库和目录仅指定起点。独立选择窗口支持搜索、预览、按顺序添加和移除。命令等待确认，返回 `data.cancelled=false` 和按选择顺序解析的 `data.items`。取消或关闭返回 `cancelled=true, items=[]`，退出 0。
+所有选择参数可省略。默认单选，优先打开最近使用的在线库。可限制 `image|gif|video`，多选最多 256 项。库和目录默认仅指定起点。支持 `pickFilters` 时，`--only-library` 将选择限制在 `--library` 所指定的库。使用 `--type image` 时可加 `--formats=jpeg,png,webp`，支持 jpeg、png、webp、bmp 的任意组合。独立选择窗口支持搜索、预览、按顺序添加和移除。命令等待确认，返回 `data.cancelled=false` 和按选择顺序解析的 `data.items`。取消或关闭返回 `cancelled=true, items=[]`，退出 0。
 
 ### 受控导入
 

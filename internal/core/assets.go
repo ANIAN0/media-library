@@ -19,6 +19,7 @@ func invalid(msg string) error {
 }
 
 type AssetInput struct {
+	Size      *int64 `json:"size,omitempty"`
 	MediaID   string `json:"mediaId,omitempty"`
 	LibraryID string `json:"libraryId"`
 	RelPath   string `json:"relPath,omitempty"`
@@ -157,6 +158,9 @@ func (s *IndexStore) indexedFile(ctx context.Context, rel string) (FileRecord, e
 
 func (s *IndexStore) resolve(ctx context.Context, lib Library, in AssetInput, mode string, edge int, lookup *reverseLookup) (AssetResult, error) {
 	r := AssetResult{LibraryID: lib.ID, Status: "missing"}
+	if in.Size != nil && (*in.Size < 0 || mode != "locate" || in.SHA256 == "" || in.FileRef != "" || in.RelPath != "" || in.MediaID != "" || in.AssetID != "") {
+		return r, invalid("size 仅用于按摘要定位，必须为非负字节数")
+	}
 	if in.MediaID != "" {
 		if in.RelPath != "" || in.FileRef != "" || in.AssetID != "" {
 			return r, invalid("mediaId 不能与其他定位方式混用")
@@ -264,7 +268,7 @@ func (s *IndexStore) resolve(ctx context.Context, lib Library, in AssetInput, mo
 	// Only a missing path or an explicit lookup requires a reverse search.
 	if in.FileRef == "" && !lookup.scanned {
 		lookup.scanned = true
-		lookup.err = s.findContent(ctx, lib, nil, lookup.matches)
+		lookup.err = s.findContent(ctx, lib, in.Size, lookup.matches)
 	} else if in.FileRef != "" && !lookup.scanned {
 		matches := map[string][]string{in.SHA256: nil}
 		if e := s.findContent(ctx, lib, &snap.Size, matches); e != nil {
@@ -339,9 +343,20 @@ func (s *Service) Batch(ctx context.Context, mode string, items []AssetInput, ed
 	}
 	for id, indices := range groups {
 		lib, idx, err := s.OpenIndex(ctx, id, false)
-		lookup := reverseLookup{matches: make(map[string][]string)}
+		lookups := map[int64]*reverseLookup{}
+		bySize := func(in AssetInput) *reverseLookup {
+			key := int64(-1)
+			if in.Size != nil {
+				key = *in.Size
+			}
+			if lookups[key] == nil {
+				lookups[key] = &reverseLookup{matches: make(map[string][]string)}
+			}
+			return lookups[key]
+		}
 		for _, i := range indices {
 			in := items[i]
+			lookup := bySize(in)
 			if in.FileRef != "" {
 				snap, _ := unpack(in.FileRef)
 				lookup.matches[snap.Sum] = nil
@@ -356,7 +371,7 @@ func (s *Service) Batch(ctx context.Context, mode string, items []AssetInput, ed
 			}
 			e := err
 			if e == nil {
-				out[i], e = idx.resolve(ctx, lib, items[i], mode, edge, &lookup)
+				out[i], e = idx.resolve(ctx, lib, items[i], mode, edge, bySize(items[i]))
 				if e == nil && out[i].RelPath != "" && mode != "thumbnail" && (out[i].Status == "available" || out[i].Status == "moved") {
 					idx.linkResult(ctx, &out[i])
 				}

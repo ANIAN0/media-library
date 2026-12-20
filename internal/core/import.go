@@ -20,13 +20,38 @@ type ImportReport struct {
 	Errors   []string `json:"errors,omitempty"`
 }
 
+func (s *Service) importDirectory(lib Library, scope string) (string, error) {
+	rel, err := ValidateRelativePath(scope)
+	if err != nil {
+		return "", err
+	}
+	dir, err := lib.CheckedPath(rel)
+	if err != nil {
+		if rel != "" && errors.Is(err, os.ErrNotExist) {
+			if _, rootErr := lib.CheckedPath(""); rootErr == nil {
+				return "", NewError(ErrCodeNotFound, ExitPathOrRegistry, false, "check_directory", "导入目录不存在，请先创建："+rel, err)
+			}
+		}
+		return "", err
+	}
+	if strings.HasPrefix(CanonicalRootKey(dir)+"/", CanonicalRootKey(s.DataDir)+"/") {
+		return "", invalid("不能导入到媒体库私有缓存")
+	}
+	for _, part := range strings.Split(rel, "/") {
+		if ShouldIgnoreEntry(part) {
+			return "", invalid("目标目录不在索引范围内")
+		}
+	}
+	return dir, nil
+}
+
 // ImportFilesToFolder safely copies supported media files into lib.RootPath/scopeRel.
 // Never moves or modifies source files, writes via .part temp files, and avoids overwriting existing names.
-func ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcPaths []string) (ImportReport, error) {
+func (s *Service) ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcPaths []string) (ImportReport, error) {
 	if lib.State == "offline" {
 		return ImportReport{}, NewError(ErrCodeRootOffline, ExitPathOrRegistry, true, "reconnect_root", "库目录不可访问，无法导入", nil)
 	}
-	destDir, err := lib.CheckedPath(scopeRel)
+	destDir, err := s.importDirectory(lib, scopeRel)
 	if err != nil {
 		return ImportReport{}, err
 	}
@@ -63,7 +88,7 @@ func ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcP
 			continue
 		}
 		base := filepath.Base(cleanSrc)
-		if _, ok := detectMediaKind(base); !ok {
+		if _, ok := detectMediaKind(base); !ok || ShouldIgnoreEntry(base) || ValidateSingleFilename(base) != nil {
 			rep.Skipped++
 			continue
 		}

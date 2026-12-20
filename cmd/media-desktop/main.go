@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,7 @@ type desktopApp struct {
 	queryCancel    context.CancelFunc
 	dirty          map[string]bool
 	pendingSelect  string
+	libraryNotice  string
 	platform       string
 	lastRevision   int64
 	pageStarts     []string
@@ -422,8 +424,7 @@ func (a *desktopApp) bootstrap() {
 			a.errMsg = err.Error()
 			return
 		}
-		a.reloadLibraries()
-		a.openLibrary(lib, a.initSelect, "", false)
+		a.openRegistered(lib, a.initSelect)
 		return
 	}
 
@@ -443,10 +444,20 @@ func (a *desktopApp) bootstrap() {
 	}
 }
 
-func (a *desktopApp) reloadLibraries() {
+func (a *desktopApp) openRegistered(lib core.Library, selection string) {
+	if !a.reloadLibraries() {
+		lib.Warnings = append(lib.Warnings, a.libraryNotice)
+	}
+	a.openLibrary(lib, selection, "", false)
+}
+
+func (a *desktopApp) reloadLibraries() bool {
 	if libs, err := a.svc.State.ListLibraries(a.ctx); err == nil {
 		a.libraries = libs
+		return true
 	}
+	a.libraryNotice = "读取媒体库列表失败，请重试"
+	return false
 }
 
 func (a *desktopApp) cancelScan() {
@@ -482,6 +493,7 @@ func (a *desktopApp) openLibrary(lib core.Library, selectRel, initialScope strin
 	a.folders = nil
 	a.authors = nil
 	a.totalFileCount = 0
+	a.libraryNotice = strings.Join(lib.Warnings, "  ")
 	a.org = organizer{collection: a.initCollection, open: a.initCollection != ""}
 	a.initCollection = ""
 	a.scopeRel = initialScope
@@ -647,8 +659,7 @@ func (a *desktopApp) pickAndAddLibrary() {
 		a.errMsg = err.Error()
 		return
 	}
-	a.reloadLibraries()
-	a.openLibrary(lib, "", "", false)
+	a.openRegistered(lib, "")
 }
 
 func (a *desktopApp) pickAndImportFiles() {
@@ -684,7 +695,7 @@ func (a *desktopApp) importFilesAsync(paths []string) {
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		rep, err := core.ImportFilesToFolder(ctx, lib, scope, paths)
+		rep, err := a.svc.ImportFilesToFolder(ctx, lib, scope, paths)
 		if ctx.Err() != nil {
 			return
 		}
@@ -722,6 +733,11 @@ func (a *desktopApp) forgetLibrary(id string) {
 	if id == "" {
 		return
 	}
+	if err := a.svc.State.ForgetLibrary(a.ctx, id); err != nil {
+		a.libraryNotice = core.AsError(err).Message
+		return
+	}
+	a.libraryNotice = ""
 	wasActive := a.activeLib != nil && a.activeLib.ID == id
 	if wasActive {
 		a.cancelScan()
@@ -740,8 +756,11 @@ func (a *desktopApp) forgetLibrary(id string) {
 		a.authorID = ""
 		a.platform = ""
 	}
-	_ = a.svc.State.ForgetLibrary(a.ctx, id)
-	a.reloadLibraries()
+	if !a.reloadLibraries() {
+		a.libraries = slices.DeleteFunc(a.libraries, func(lib core.Library) bool { return lib.ID == id })
+		a.syncAutoSidebar()
+		return
+	}
 	if wasActive && len(a.libraries) > 0 {
 		a.openLibrary(a.libraries[0], "", "", false)
 	} else {
@@ -996,9 +1015,9 @@ func (a *desktopApp) runQueryAsync(reset bool, selectRel string) {
 		if !reset || err != nil {
 			return
 		}
-		folders, _ := idx.ListFolders(ctx, params.ScopeRel)
-		authors, _ := idx.ListAuthors(ctx, 40)
-		st, _ := idx.Status(ctx, lib)
+		folders, folderErr := idx.ListFolders(ctx, params.ScopeRel)
+		authors, authorErr := idx.ListAuthors(ctx, 40)
+		st, statusErr := idx.Status(ctx, lib)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1006,9 +1025,18 @@ func (a *desktopApp) runQueryAsync(reset bool, selectRel string) {
 			if gen != a.currentGen() || a.queryGen != qGen {
 				return
 			}
-			a.folders = folders
-			a.authors = authors
-			a.totalFileCount = st.FileCount
+			if folderErr == nil {
+				a.folders = folders
+			}
+			if authorErr == nil {
+				a.authors = authors
+			}
+			if statusErr == nil {
+				a.totalFileCount = st.FileCount
+			}
+			if folderErr != nil || authorErr != nil || statusErr != nil {
+				a.errMsg = "读取索引信息失败，请刷新重试，持续失败时重建索引"
+			}
 			a.syncAutoSidebar()
 		})
 	}()
@@ -1522,6 +1550,14 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 	}
 
 	mainEl.Children(func() {
+		if a.libraryNotice != "" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(10, 16, 0, 16).Gap(8).Children(func() {
+				ui.Text(c, a.libraryNotice).FontSize(12).TextColor(p.danger).SingleLine().Tooltip(a.libraryNotice)
+				if linkBtn(c, p, "dismiss-library-notice", line.X(), "关闭") {
+					a.libraryNotice = ""
+				}
+			})
+		}
 		// Compact filter/error strip only when actually active
 		showError := a.errMsg != "" && !a.org.open
 		showStatus := a.statusMsg != "" && !a.scanning && !a.importing && a.errMsg == ""
@@ -2029,6 +2065,8 @@ func main() {
 	collection := flag.String("collection", "", "smart collection id")
 	pick := flag.Bool("pick", false, "return selection")
 	kind := flag.String("type", "", "picker filter")
+	allowedLibrary := flag.String("allowed-library", "", "restrict picker to library ID")
+	formats := flag.String("formats", "", "allowed image formats")
 	limit := flag.Int("max", 1, "selection limit")
 	flag.Parse()
 	if !*pick && !mygo.App.RequestSingleInstanceLock() {
@@ -2045,7 +2083,7 @@ func main() {
 	title := "媒体库"
 	if *pick {
 		title = "选择媒体素材"
-		app.picker = &pickerState{kind: *kind, limit: *limit}
+		app.picker = &pickerState{kind: *kind, limit: *limit, library: *allowedLibrary, formats: *formats}
 	} else {
 		mygo.App.OnSecondInstance(app.receiveOpen)
 	}

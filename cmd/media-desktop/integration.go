@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"image"
 	"os"
+	"path"
 	"slices"
+	"strings"
 
 	"github.com/ANIAN0/media-library/internal/core"
 	"github.com/egoist/mygo/ui"
@@ -44,17 +47,17 @@ func (a *desktopApp) receiveOpen(args []string, wd string) {
 			a.errMsg = e.Error()
 			return
 		}
-		a.reloadLibraries()
 		a.initCollection = *collection
-		a.openLibrary(lib, *sel, "", false)
+		a.openRegistered(lib, *sel)
 	})
 }
 
 type pickerState struct {
-	kind      string
-	limit     int
-	chosen    []core.AssetInput
-	confirmed bool
+	library, formats string
+	kind             string
+	limit            int
+	chosen           []core.AssetInput
+	confirmed        bool
 }
 
 func (p *pickerState) writeResult() {
@@ -62,6 +65,25 @@ func (p *pickerState) writeResult() {
 		p.chosen = []core.AssetInput{}
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(p.chosen)
+}
+
+// Validate the actual image header before changing the selection. A renamed
+// bitmap must not discard the other selections after the window closes.
+func (p *pickerState) acceptsImage(lib core.Library, f core.FileRecord) bool {
+	if p.formats == "" {
+		return true
+	}
+	abs, err := lib.CheckedFile(f)
+	if err != nil {
+		return false
+	}
+	file, err := os.Open(abs)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	_, format, err := image.DecodeConfig(file)
+	return err == nil && slices.Contains(strings.Split(p.formats, ","), format)
 }
 
 func (a *desktopApp) viewPicker(c *ui.Context, p appPalette) {
@@ -77,7 +99,15 @@ func (a *desktopApp) viewPicker(c *ui.Context, p appPalette) {
 			if a.showMotion && a.detailCard.MotionFile != nil {
 				f = *a.detailCard.MotionFile
 			}
-			if pick.kind == "" || f.Kind == pick.kind {
+			format := strings.TrimPrefix(strings.ToLower(path.Ext(f.RelPath)), ".")
+			if format == "jpg" {
+				format = "jpeg"
+			}
+			if pick.library != "" && a.activeLib.ID != pick.library {
+				ui.Text(c, "仅可选择指定库中的文件").TextColor(p.textMuted)
+			} else if pick.formats != "" && !slices.Contains(strings.Split(pick.formats, ","), format) {
+				ui.Text(c, "可选 "+strings.ToUpper(strings.ReplaceAll(pick.formats, ",", "、"))).TextColor(p.textMuted)
+			} else if pick.kind == "" || f.Kind == pick.kind {
 				i := slices.IndexFunc(pick.chosen, func(item core.AssetInput) bool { return item.LibraryID == a.activeLib.ID && item.RelPath == f.RelPath })
 				label := "选中当前文件"
 				if i >= 0 {
@@ -89,6 +119,8 @@ func (a *desktopApp) viewPicker(c *ui.Context, p appPalette) {
 						pick.chosen = slices.Delete(pick.chosen, i, i+1)
 					case pick.limit > 1 && len(pick.chosen) >= pick.limit:
 						a.errMsg = "已达选择上限，请先移除文件"
+					case !pick.acceptsImage(*a.activeLib, f):
+						a.errMsg = "图片无法读取或实际格式不符合要求，请重新选择"
 					default:
 						if pick.limit == 1 {
 							pick.chosen = nil

@@ -491,7 +491,10 @@ func (s *IndexStore) commitFolder(
 			return 0, 0, 0, 0, err
 		}
 		if old == fingerprint && (parsed != nil || batch) {
-			revision = s.getRevisionTx(ctx, tx)
+			revision, err = s.getRevisionTx(ctx, tx)
+			if err != nil {
+				return
+			}
 			err = tx.Commit()
 			return
 		}
