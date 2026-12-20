@@ -3,10 +3,12 @@
 package core
 
 import (
+	"errors"
 	"image"
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -21,17 +23,17 @@ const (
 )
 
 var (
-	modShell32                   = windows.NewLazySystemDLL("shell32.dll")
-	modOle32                     = windows.NewLazySystemDLL("ole32.dll")
-	modGdi32                     = windows.NewLazySystemDLL("gdi32.dll")
+	modShell32                      = windows.NewLazySystemDLL("shell32.dll")
+	modOle32                        = windows.NewLazySystemDLL("ole32.dll")
+	modGdi32                        = windows.NewLazySystemDLL("gdi32.dll")
 	procSHCreateItemFromParsingName = modShell32.NewProc("SHCreateItemFromParsingName")
-	procCoInitializeEx           = modOle32.NewProc("CoInitializeEx")
-	procCoUninitialize           = modOle32.NewProc("CoUninitialize")
-	procGetObjectW               = modGdi32.NewProc("GetObjectW")
-	procGetDIBits                = modGdi32.NewProc("GetDIBits")
-	procCreateCompatibleDC       = modGdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC                 = modGdi32.NewProc("DeleteDC")
-	procDeleteObject             = modGdi32.NewProc("DeleteObject")
+	procCoInitializeEx              = modOle32.NewProc("CoInitializeEx")
+	procCoUninitialize              = modOle32.NewProc("CoUninitialize")
+	procGetObjectW                  = modGdi32.NewProc("GetObjectW")
+	procGetDIBits                   = modGdi32.NewProc("GetDIBits")
+	procCreateCompatibleDC          = modGdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC                    = modGdi32.NewProc("DeleteDC")
+	procDeleteObject                = modGdi32.NewProc("DeleteObject")
 
 	// {bcc18b79-ba16-442f-80c4-8a59c30c463b}
 	iidIShellItemImageFactory = windows.GUID{
@@ -123,13 +125,23 @@ func extractVideoThumb(absPath string, maxEdge int) (image.Image, error) {
 	}
 	videoWorkerOnce.Do(startVideoThumbWorker)
 	resp := make(chan videoThumbResult, 1)
-	videoWorkerCh <- videoThumbRequest{
+	timeout := time.NewTimer(8 * time.Second)
+	defer timeout.Stop()
+	select {
+	case videoWorkerCh <- videoThumbRequest{
 		absPath: absPath,
 		maxEdge: maxEdge,
 		resp:    resp,
+	}:
+	case <-timeout.C:
+		return nil, errors.New("视频封面排队超时")
 	}
-	res := <-resp
-	return res.img, res.err
+	select {
+	case res := <-resp:
+		return res.img, res.err
+	case <-timeout.C:
+		return nil, errors.New("视频取帧超时")
+	}
 }
 
 func extractVideoFrameCOM(absPath string, maxEdge int) (image.Image, error) {

@@ -1,6 +1,9 @@
 package core
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 // Stable machine-readable error codes matching CLI v1 contract.
 const (
@@ -70,6 +73,9 @@ func NewError(code string, exit int, retryable bool, action, message string, cau
 func AsError(err error) *Error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return NewError(ErrCodeInterrupted, ExitInterrupted, true, "retry", "操作已取消", err)
 	}
 	var ce *Error
 	if errors.As(err, &ce) {

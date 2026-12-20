@@ -9,20 +9,11 @@ import (
 
 // LaunchDesktop spawns media-desktop.exe from the same install directory as the caller.
 // Uses an argument array (no shell) and detaches stdio so CLI returns immediately.
-func LaunchDesktop(rootPath, selectRel string) error {
-	exe, err := os.Executable()
+func LaunchDesktop(rootPath, selectRel string, collection ...string) error {
+	desktop, err := DesktopPath()
 	if err != nil {
-		return NewError(ErrCodeDesktopMissing, ExitPathOrRegistry, false, "reinstall", "无法定位当前程序目录", err)
+		return err
 	}
-	name := "media-desktop"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	desktop := filepath.Join(filepath.Dir(exe), name)
-	if info, err := os.Stat(desktop); err != nil || info.IsDir() {
-		return NewError(ErrCodeDesktopMissing, ExitPathOrRegistry, false, "install_desktop", "未找到同目录的桌面端程序 "+name, err)
-	}
-
 	args := make([]string, 0, 4)
 	if rootPath != "" {
 		args = append(args, "--root", rootPath)
@@ -37,6 +28,9 @@ func LaunchDesktop(rootPath, selectRel string) error {
 		}
 	}
 
+	if len(collection) > 0 && collection[0] != "" {
+		args = append(args, "--collection="+collection[0])
+	}
 	cmd := exec.Command(desktop, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
@@ -46,4 +40,21 @@ func LaunchDesktop(rootPath, selectRel string) error {
 	}
 	_ = cmd.Process.Release()
 	return nil
+}
+
+func DesktopPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", NewError(ErrCodeDesktopMissing, ExitPathOrRegistry, false, "reinstall", "无法定位当前程序目录", err)
+	}
+	name := "media-desktop"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	desktop := filepath.Join(filepath.Dir(exe), name)
+	if info, err := os.Stat(desktop); err != nil || info.IsDir() {
+		return "", NewError(ErrCodeDesktopMissing, ExitPathOrRegistry, false, "install_desktop", "未找到同目录的桌面端程序 "+name, err)
+	}
+
+	return desktop, nil
 }

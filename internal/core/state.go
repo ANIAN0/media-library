@@ -80,16 +80,20 @@ CREATE TABLE IF NOT EXISTS export_receipts (
 	UNIQUE(target, request_id)
 );
 
+CREATE TABLE IF NOT EXISTS receipt_requests(
+ target TEXT NOT NULL,request_id TEXT NOT NULL,source_key TEXT NOT NULL,
+ PRIMARY KEY(target,request_id)
+);
 CREATE INDEX IF NOT EXISTS idx_receipts_library_rel ON export_receipts(library_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_receipts_hash ON export_receipts(target, content_hash);
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := s.db.Exec(schema + organizeSchema); err != nil {
 		return NewError(ErrCodeInternal, ExitInternal, false, "check_disk", "初始化状态库结构失败", err)
 	}
 	var existing string
 	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'format_version'`).Scan(&existing)
 	if err == sql.ErrNoRows {
-		_, err = s.db.Exec(`INSERT INTO meta(key, value) VALUES ('format_version', ?)`, "1")
+		_, err = s.db.Exec(`INSERT OR IGNORE INTO meta(key, value) VALUES ('format_version', ?)`, "1")
 		if err != nil {
 			return NewError(ErrCodeInternal, ExitInternal, false, "check_disk", "写入状态库版本失败", err)
 		}
@@ -113,6 +117,13 @@ func (s *StateStore) RegisterLibrary(ctx context.Context, rawRoot string) (Libra
 	}
 	key := CanonicalRootKey(abs)
 	id := LibraryIDForRoot(abs)
+	identity, err := rootIdentity(abs)
+	if err != nil {
+		return Library{}, err
+	}
+	if strings.HasPrefix(CanonicalRootKey(abs)+"/", CanonicalRootKey(s.dataDir)+"/") {
+		return Library{}, NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "pick_folder", "不能将应用缓存登记为库", nil)
+	}
 	name := filepath.Base(abs)
 	if name == "" || name == "." || name == string(filepath.Separator) {
 		name = abs
@@ -125,8 +136,7 @@ func (s *StateStore) RegisterLibrary(ctx context.Context, rawRoot string) (Libra
 	var warnings []string
 	for _, lib := range existing {
 		if CanonicalRootKey(lib.RootPath) == key {
-			lib.State = probeRootState(lib.RootPath)
-			return lib, nil
+			return s.GetLibrary(ctx, lib.ID)
 		}
 		if IsNestedPath(lib.RootPath, abs) {
 			warnings = append(warnings, "该目录与已登记的库存在嵌套重叠: "+lib.RootPath)
@@ -134,14 +144,35 @@ func (s *StateStore) RegisterLibrary(ctx context.Context, rawRoot string) (Libra
 	}
 
 	now := nowISO()
-	_, err = s.db.ExecContext(ctx, `
+	// Re-registering the same drive letter on another volume must not
+	// inherit the previous volume's thumbnails, index or export receipts.
+	var old string
+	e := s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key=?", "root:"+id).Scan(&old)
+	if e != nil && e != sql.ErrNoRows {
+		return Library{}, e
+	}
+	if old != "" && old != identity {
+		id = stableID("lib_", key+"\x00"+identity)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Library{}, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO libraries(id, root_path, canonical_key, name, registered_at, last_opened_at)
 		VALUES (?, ?, ?, ?, ?, '')
 	`, id, abs, key, name, now)
 	if err != nil {
 		return Library{}, NewError(ErrCodeInternal, ExitInternal, false, "retry", "登记库失败", err)
 	}
-	return Library{
+	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", "root:"+id, identity); err != nil {
+		return Library{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return Library{}, err
+	}
+	return Library{identity: identity,
 		ID:         id,
 		RootPath:   abs,
 		Name:       name,
@@ -194,7 +225,28 @@ func (s *StateStore) GetLibrary(ctx context.Context, idOrPath string) (Library, 
 	if err != nil {
 		return Library{}, NewError(ErrCodeInternal, ExitInternal, false, "retry", "读取库信息失败", err)
 	}
-	lib.State = probeRootState(lib.RootPath)
+	lib.State = "offline"
+	if checkLocalPath(lib.RootPath) == nil && probeRootState(lib.RootPath) == "online" {
+		identity, e := rootIdentity(lib.RootPath)
+		if e != nil {
+			return Library{}, e
+		}
+		key := "root:" + lib.ID
+		e = s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key=?", key).Scan(&lib.identity)
+		if e == sql.ErrNoRows {
+			if _, e = s.db.ExecContext(ctx, "INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)", key, identity); e != nil {
+				return Library{}, e
+			}
+			e = s.db.QueryRowContext(ctx, "SELECT value FROM meta WHERE key=?", key).Scan(&lib.identity)
+		}
+		if e != nil {
+			return Library{}, e
+		}
+		if lib.identity != identity {
+			return Library{}, NewError(ErrCodeRootOffline, ExitPathOrRegistry, false, "check_root", "库根目录已变化，请核对原目录", nil)
+		}
+		lib.State = "online"
+	}
 	return lib, nil
 }
 

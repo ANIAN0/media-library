@@ -31,7 +31,8 @@ const (
 type thumbJob struct {
 	gen       uint64
 	libID     string
-	rootPath  string
+	lib       core.Library
+	seq       uint64
 	fileID    string
 	relPath   string
 	version   string
@@ -41,8 +42,11 @@ type thumbJob struct {
 }
 
 type desktopApp struct {
-	win *mygo.Window
-	svc *core.Service
+	org            organizer
+	initCollection string
+	picker         *pickerState
+	win            *mygo.Window
+	svc            *core.Service
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -54,7 +58,19 @@ type desktopApp struct {
 	libraries      []core.Library
 	activeLib      *core.Library
 	activeIdx      *core.IndexStore
-	watcher        *core.RootWatcher
+	session        context.Context
+	endSession     context.CancelFunc
+	queryCancel    context.CancelFunc
+	dirty          map[string]bool
+	pendingSelect  string
+	platform       string
+	lastRevision   int64
+	pageStarts     []string
+	previousPages  []string
+	previous       bool
+	advance        bool
+	detailSeq      uint64
+	searchTimer    *time.Timer
 	folders        []core.Folder
 	authors        []core.AuthorSummary
 	totalFileCount int64
@@ -64,25 +80,25 @@ type desktopApp struct {
 	sidebarTouched bool
 
 	// Query & view state
-	searchQuery  string
-	lastQuery    string
-	lastSearchAt time.Time
-	searchDirty  bool
-	typeTab      int    // 0=all, 1=image, 2=gif, 3=video
-	sortBy       string // time, name, size
-	order        string // desc, asc
-	cards        []core.Card
-	nextCursor   string
-	queryGen     uint64
-	loading      bool
-	loadingMore  bool
-	importing    bool
-	statusMsg    string
-	errMsg       string
+	searchQuery string
+	lastQuery   string
+
+	typeTab     int    // 0=all, 1=image, 2=gif, 3=video
+	sortBy      string // time, name, size
+	order       string // desc, asc
+	cards       []core.Card
+	nextCursor  string
+	queryGen    uint64
+	loading     bool
+	loadingMore bool
+	importing   bool
+	statusMsg   string
+	errMsg      string
 
 	// Scanning state
 	scanning   bool
 	scanCancel context.CancelFunc
+	scanID     uint64
 
 	// Grid & selection
 	gridState  ui.GridState
@@ -109,7 +125,7 @@ type desktopApp struct {
 	thumbs       map[string]*ui.Bitmap
 	thumbOrder   []string
 	thumbPending map[string]bool
-	thumbFailed  map[string]bool
+	thumbFailed  map[string]time.Time
 	imgThumbJobs chan thumbJob
 	vidThumbJobs chan thumbJob
 	previewJobs  chan thumbJob
@@ -134,10 +150,10 @@ func newDesktopApp(initRoot, initSelect string) (*desktopApp, error) {
 		lastSelID:    -1,
 		thumbs:       make(map[string]*ui.Bitmap),
 		thumbPending: make(map[string]bool),
-		thumbFailed:  make(map[string]bool),
+		thumbFailed:  make(map[string]time.Time),
 		imgThumbJobs: make(chan thumbJob, 96),
 		vidThumbJobs: make(chan thumbJob, 48),
-		previewJobs:  make(chan thumbJob, 8),
+		previewJobs:  make(chan thumbJob, 1),
 	}
 	a.startWorkers()
 	return a, nil
@@ -180,7 +196,7 @@ func (a *desktopApp) thumbWorker(ch <-chan thumbJob) {
 			if !ok {
 				return
 			}
-			if !job.isPreview && job.gen != a.currentGen() {
+			if job.gen != a.currentGen() {
 				continue
 			}
 			a.processThumbJob(job)
@@ -189,10 +205,30 @@ func (a *desktopApp) thumbWorker(ch <-chan thumbJob) {
 }
 
 func (a *desktopApp) processThumbJob(job thumbJob) {
-	abs, _, err := core.ResolveWithinRoot(job.rootPath, job.relPath)
+	abs, err := job.lib.CheckedFile(core.FileRecord{RelPath: job.relPath, Version: job.version})
 	if err != nil {
 		a.markThumbDone(job, nil, err)
 		return
+	}
+	if job.isPreview && job.kind == core.KindGIF {
+		if data, e := core.ReadAnimation(abs); e == nil {
+			if decoder, e := ui.NewGIFDecoder(data); e == nil {
+				a.win.Update(func() {
+					if job.gen != a.currentGen() || job.seq != a.detailSeq || a.detailCard == nil {
+						return
+					}
+					p, e := ui.NewVideoPlayer(decoder)
+					if e != nil {
+						a.previewErr = "无法播放动图"
+						return
+					}
+					p.SetLoop(true).SetMuted(true)
+					a.player = p
+					a.playerKey = a.previewKey
+				})
+				return
+			}
+		}
 	}
 	tc := a.svc.ThumbsFor(job.libID)
 	thumbPath, err := tc.GetOrCreate(abs, job.fileID, job.version, job.kind, job.maxEdge)
@@ -215,7 +251,13 @@ func (a *desktopApp) markThumbDone(job thumbJob, bmp *ui.Bitmap, err error) {
 	}
 	key := thumbCacheKey(job.fileID, job.version)
 	a.win.Update(func() {
+		if job.gen != a.currentGen() {
+			return
+		}
 		if job.isPreview {
+			if job.seq != a.detailSeq {
+				return
+			}
 			if a.detailCard == nil || a.previewKey != job.fileID+":"+job.version {
 				return
 			}
@@ -228,13 +270,11 @@ func (a *desktopApp) markThumbDone(job thumbJob, bmp *ui.Bitmap, err error) {
 			return
 		}
 		delete(a.thumbPending, key)
-		if job.gen != a.currentGen() {
-			return
-		}
 		if err != nil || bmp == nil {
-			a.thumbFailed[key] = true
+			a.thumbFailed[key] = time.Now().Add(time.Minute)
 			return
 		}
+		delete(a.thumbFailed, key)
 		if _, exists := a.thumbs[key]; !exists {
 			a.thumbs[key] = bmp
 			a.thumbOrder = append(a.thumbOrder, key)
@@ -256,18 +296,18 @@ func (a *desktopApp) enqueueThumb(card core.Card) {
 		return
 	}
 	key := thumbCacheKey(card.PrimaryFile.ID, card.PrimaryFile.Version)
-	if _, ok := a.thumbs[key]; ok || a.thumbPending[key] || a.thumbFailed[key] {
+	if _, ok := a.thumbs[key]; ok || a.thumbPending[key] || time.Now().Before(a.thumbFailed[key]) {
 		return
 	}
 	job := thumbJob{
-		gen:      a.currentGen(),
-		libID:    a.activeLib.ID,
-		rootPath: a.activeLib.RootPath,
-		fileID:   card.PrimaryFile.ID,
-		relPath:  card.PrimaryFile.RelPath,
-		version:  card.PrimaryFile.Version,
-		kind:     card.Kind,
-		maxEdge:  core.DefaultThumbSize,
+		gen:   a.currentGen(),
+		libID: a.activeLib.ID,
+		lib:   *a.activeLib, seq: a.detailSeq,
+		fileID:  card.PrimaryFile.ID,
+		relPath: card.PrimaryFile.RelPath,
+		version: card.PrimaryFile.Version,
+		kind:    card.Kind,
+		maxEdge: core.DefaultThumbSize,
 	}
 	ch := a.imgThumbJobs
 	if card.Kind == core.KindVideo {
@@ -281,10 +321,28 @@ func (a *desktopApp) enqueueThumb(card core.Card) {
 }
 
 func (a *desktopApp) stopWatcher() {
-	if a.watcher != nil {
-		a.watcher.Close()
-		a.watcher = nil
+	a.bumpGen()
+	if a.searchTimer != nil {
+		a.searchTimer.Stop()
 	}
+	if a.endSession != nil {
+		a.endSession()
+		a.endSession = nil
+	}
+	if a.queryCancel != nil {
+		a.queryCancel()
+		a.queryCancel = nil
+	}
+	a.importing = false
+	a.loading = false
+	a.loadingMore = false
+	a.pendingSelect = ""
+	a.lastRevision = 0
+	a.previousPages = nil
+	a.pageStarts = nil
+	a.advance = false
+	a.previous = false
+	a.dirty = make(map[string]bool)
 }
 
 func (a *desktopApp) shutdown() {
@@ -292,9 +350,7 @@ func (a *desktopApp) shutdown() {
 	a.stopWatcher()
 	a.cancelScan()
 	a.cancel()
-	close(a.imgThumbJobs)
-	close(a.vidThumbJobs)
-	close(a.previewJobs)
+
 	a.wg.Wait()
 	if a.activeIdx != nil {
 		_ = a.activeIdx.Close()
@@ -318,6 +374,9 @@ func (a *desktopApp) loadPrefs() core.AppPrefs {
 }
 
 func (a *desktopApp) savePrefs() {
+	if a.picker != nil {
+		return
+	}
 	libID := ""
 	if a.activeLib != nil {
 		libID = a.activeLib.ID
@@ -355,7 +414,10 @@ func (a *desktopApp) bootstrap() {
 	a.typeTab = prefs.LastTypeTab
 
 	if a.initRoot != "" {
-		lib, err := a.svc.State.RegisterLibrary(a.ctx, a.initRoot)
+		lib, err := a.svc.State.GetLibrary(a.ctx, a.initRoot)
+		if a.picker == nil && err != nil && core.AsError(err).Code == core.ErrCodeNotRegistered {
+			lib, err = a.svc.State.RegisterLibrary(a.ctx, a.initRoot)
+		}
 		if err != nil {
 			a.errMsg = err.Error()
 			return
@@ -388,11 +450,14 @@ func (a *desktopApp) reloadLibraries() {
 }
 
 func (a *desktopApp) cancelScan() {
+	a.scanID++
+	clear(a.dirty)
 	if a.scanCancel != nil {
 		a.scanCancel()
 		a.scanCancel = nil
 	}
 	a.scanning = false
+	a.statusMsg = ""
 }
 
 func (a *desktopApp) openLibrary(lib core.Library, selectRel, initialScope string, keepFilters bool) {
@@ -404,11 +469,11 @@ func (a *desktopApp) openLibrary(lib core.Library, selectRel, initialScope strin
 		a.activeIdx = nil
 	}
 
-	a.bumpGen()
+	a.session, a.endSession = context.WithCancel(a.ctx)
 	a.thumbs = make(map[string]*ui.Bitmap)
 	a.thumbOrder = nil
 	a.thumbPending = make(map[string]bool)
-	a.thumbFailed = make(map[string]bool)
+	a.thumbFailed = make(map[string]time.Time)
 	a.gridState = ui.GridState{}
 	a.selectedID = -1
 	a.lastSelID = -1
@@ -417,93 +482,154 @@ func (a *desktopApp) openLibrary(lib core.Library, selectRel, initialScope strin
 	a.folders = nil
 	a.authors = nil
 	a.totalFileCount = 0
+	a.org = organizer{collection: a.initCollection, open: a.initCollection != ""}
+	a.initCollection = ""
 	a.scopeRel = initialScope
 	a.authorID = ""
+	a.platform = ""
 	if !keepFilters {
 		a.typeTab = 0
 		a.searchQuery = ""
 		a.lastQuery = ""
-		a.searchDirty = false
 	}
 	a.errMsg = ""
 	a.statusMsg = ""
 
-	loaded, idx, err := a.svc.OpenIndex(a.ctx, lib.ID, false)
+	loaded, idx, err := a.svc.OpenIndex(a.session, lib.ID, true)
+	a.activeLib = &lib
 	if err != nil {
-		ce := core.AsError(err)
-		a.activeLib = &lib
-		if ce.Code == core.ErrCodeIndexNotReady {
-			loaded, idx, err = a.svc.OpenIndex(a.ctx, lib.ID, true)
-			if err != nil {
-				a.errMsg = err.Error()
-				return
-			}
-			a.activeLib = &loaded
-			a.activeIdx = idx
-			_ = a.svc.State.TouchLibraryOpened(a.ctx, loaded.ID)
-			a.savePrefs()
-			a.syncAutoSidebar()
-			a.startWatcher(loaded)
-			a.startScan("")
-			return
-		}
-		a.errMsg = ce.Message
+		a.errMsg = core.AsError(err).Message
 		return
 	}
-
 	a.activeLib = &loaded
 	a.activeIdx = idx
-	_ = a.svc.State.TouchLibraryOpened(a.ctx, loaded.ID)
+	if a.picker == nil {
+		_ = a.svc.State.TouchLibraryOpened(a.session, loaded.ID)
+	}
+	if selectRel != "" {
+		norm, e := core.ValidateRelativePath(selectRel)
+		if e == nil {
+			p, pe := loaded.CheckedPath(norm)
+			if pe == nil {
+				if st, se := os.Stat(p); se == nil && st.IsDir() {
+					a.scopeRel = norm
+				} else {
+					a.pendingSelect = norm
+					a.scopeRel = path.Dir(norm)
+					if a.scopeRel == "." {
+						a.scopeRel = ""
+					}
+				}
+			} else {
+				a.errMsg = pe.Error()
+			}
+		} else {
+			a.errMsg = e.Error()
+		}
+	}
 	a.savePrefs()
 	a.syncAutoSidebar()
-	a.startWatcher(loaded)
-	a.runQueryAsync(true, selectRel)
+	a.runQueryAsync(true, a.pendingSelect)
+	if loaded.State == "online" {
+		a.startWatcher(loaded)
+		if a.scopeRel != "" {
+			a.dirty[""] = true
+		}
+		a.startScan(a.scopeRel)
+	} else {
+		a.errMsg = "库目录离线，正在显示缓存"
+	}
 }
 
-func (a *desktopApp) startWatcher(lib core.Library) {
-	if lib.State != "online" {
+// The event reader never scans. Coalesce scopes on the UI thread while a
+// cancellable scan is running. A full scan subsumes pending child scopes.
+func (a *desktopApp) queueScan(rel string) {
+	if rel == "" {
+		clear(a.dirty)
+	}
+	if !a.dirty[""] {
+		a.dirty[rel] = true
+	}
+	if len(a.dirty) > 32 {
+		clear(a.dirty)
+		a.dirty[""] = true
+	}
+	a.nextScan()
+}
+func (a *desktopApp) nextScan() {
+	if a.scanning {
 		return
 	}
-	gen := a.currentGen()
-	idx := a.activeIdx
+	for rel := range a.dirty {
+		delete(a.dirty, rel)
+		a.startScan(rel)
+		return
+	}
+}
+func (a *desktopApp) startWatcher(lib core.Library) {
+	ctx, idx, gen := a.session, a.activeIdx, a.currentGen()
+	a.wg.Add(1)
 	go func() {
-		w, err := core.StartRootWatcher(a.ctx, lib.RootPath, func(dirtyDirs []string) {
-			if a.currentGen() != gen || idx == nil {
+		defer a.wg.Done()
+		dirty := func(dirs []string) {
+			if ctx.Err() != nil {
 				return
 			}
-			changed := false
-			for _, rel := range dirtyDirs {
-				if a.currentGen() != gen {
+			a.win.Update(func() {
+				if gen != a.currentGen() {
 					return
 				}
-				rep, serr := idx.ScanLibrary(a.ctx, lib, core.IndexOptions{ScopeRel: rel}, nil)
-				if serr == nil && (rep.FilesAdded > 0 || rep.FilesUpdated > 0 || rep.FilesRemoved > 0) {
-					changed = true
+				for _, dir := range dirs {
+					a.queueScan(dir)
 				}
-			}
-			if changed && a.win != nil {
+			})
+		}
+		w, err := core.StartRootWatcher(ctx, lib.RootPath, dirty, a.svc.DataDir)
+		if err == nil {
+			defer w.Close()
+		} else {
+			a.win.Update(func() {
+				if gen == a.currentGen() {
+					a.errMsg = "监听不可用，使用定期校准"
+				}
+			})
+		}
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		lastFull := time.Now()
+		var observed, observedMetadata int64 = -1, -1
+		lastTrim := time.Now().Add(-59 * time.Minute)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if time.Since(lastTrim) > time.Hour {
+					a.svc.ThumbsFor(lib.ID).Trim(ctx)
+					lastTrim = time.Now()
+				}
+				if err != nil && time.Since(lastFull) > 5*time.Minute {
+					dirty([]string{""})
+					lastFull = time.Now()
+				}
+				rev, e := idx.Revision(ctx)
+				meta, me := a.svc.State.MetadataRevision(ctx)
+				if e != nil || me != nil || observed == rev && observedMetadata == meta {
+					continue
+				}
+				observed = rev
+				observedMetadata = meta
 				a.win.Update(func() {
-					if a.currentGen() != gen {
-						return
+					if gen == a.currentGen() && !a.scanning && !a.loading && !a.org.busy && (a.lastRevision != rev || a.org.catalog.Revision != meta) {
+						if a.org.prepared != nil || a.org.open && (a.org.tab == 2 || a.org.editor.editing) && a.org.edit.ID != "" {
+							a.errMsg = "素材或标签已变化，请重新加载后再编辑"
+							return
+						}
+						a.runQueryAsync(true, a.pendingSelect)
 					}
-					a.statusMsg = "已自动同步"
-					a.runQueryAsync(true, "")
 				})
 			}
-		})
-		if err != nil || a.win == nil {
-			if w != nil {
-				w.Close()
-			}
-			return
 		}
-		a.win.Update(func() {
-			if a.currentGen() != gen {
-				w.Close()
-				return
-			}
-			a.watcher = w
-		})
 	}()
 }
 
@@ -548,19 +674,18 @@ func (a *desktopApp) importFilesAsync(paths []string) {
 		return
 	}
 	lib := *a.activeLib
-	idx := a.activeIdx
 	scope := a.scopeRel
 	gen := a.currentGen()
+	ctx := a.session
 	a.importing = true
 	a.statusMsg = fmt.Sprintf("正在导入 %d 项…", len(paths))
 	a.errMsg = ""
 
+	a.wg.Add(1)
 	go func() {
-		rep, err := core.ImportFilesToFolder(a.ctx, lib, scope, paths)
-		if rep.Imported > 0 && a.currentGen() == gen {
-			_, _ = idx.ScanLibrary(a.ctx, lib, core.IndexOptions{ScopeRel: scope}, nil)
-		}
-		if a.win == nil {
+		defer a.wg.Done()
+		rep, err := core.ImportFilesToFolder(ctx, lib, scope, paths)
+		if ctx.Err() != nil {
 			return
 		}
 		a.win.Update(func() {
@@ -575,7 +700,7 @@ func (a *desktopApp) importFilesAsync(paths []string) {
 			}
 			if rep.Imported > 0 {
 				a.statusMsg = fmt.Sprintf("已导入 %d 项", rep.Imported)
-				a.runQueryAsync(true, "")
+				a.queueScan(scope)
 			} else if rep.Skipped > 0 {
 				a.statusMsg = fmt.Sprintf("已跳过 %d 个不支持或已存在的文件", rep.Skipped)
 			}
@@ -587,7 +712,7 @@ func (a *desktopApp) openActiveFolder() {
 	if a.activeLib == nil {
 		return
 	}
-	abs, _, err := core.ResolveWithinRoot(a.activeLib.RootPath, a.scopeRel)
+	abs, err := a.activeLib.CheckedPath(a.scopeRel)
 	if err == nil {
 		_ = core.OpenWithSystem(abs)
 	}
@@ -613,6 +738,7 @@ func (a *desktopApp) forgetLibrary(id string) {
 		a.totalFileCount = 0
 		a.scopeRel = ""
 		a.authorID = ""
+		a.platform = ""
 	}
 	_ = a.svc.State.ForgetLibrary(a.ctx, id)
 	a.reloadLibraries()
@@ -632,22 +758,27 @@ func (a *desktopApp) startScan(scopeRel string) {
 	idx := a.activeIdx
 	gen := a.currentGen()
 
-	scanCtx, cancel := context.WithCancel(a.ctx)
+	a.scanID++
+	scanID := a.scanID
+	scanCtx, cancel := context.WithCancel(a.session)
 	a.scanCancel = cancel
 	a.scanning = true
 	a.statusMsg = "正在扫描…"
 
+	a.wg.Add(1)
 	go func() {
+		defer a.wg.Done()
+		defer cancel()
 		report, err := idx.ScanLibrary(scanCtx, lib, core.IndexOptions{ScopeRel: scopeRel}, func(p core.IndexProgress) {
 			if a.win == nil {
 				return
 			}
 			a.win.Update(func() {
-				if a.currentGen() != gen {
+				if a.currentGen() != gen || scanID != a.scanID {
 					return
 				}
 				a.statusMsg = fmt.Sprintf("扫描中 · +%d ~%d -%d", p.FilesAdded, p.FilesUpdated, p.FilesRemoved)
-				if len(a.cards) == 0 && p.FilesAdded > 0 {
+				if len(a.cards) == 0 && !a.loading && p.FilesAdded > 0 {
 					a.runQueryAsync(true, "")
 				}
 			})
@@ -656,7 +787,7 @@ func (a *desktopApp) startScan(scopeRel string) {
 			return
 		}
 		a.win.Update(func() {
-			if a.currentGen() != gen {
+			if a.currentGen() != gen || scanID != a.scanID || !a.scanning {
 				return
 			}
 			a.scanning = false
@@ -664,29 +795,48 @@ func (a *desktopApp) startScan(scopeRel string) {
 			if err != nil {
 				a.errMsg = core.AsError(err).Message
 			} else {
-				a.errMsg = ""
+				if report.Partial {
+					a.errMsg = "部分目录未完成，请重新扫描"
+				}
 				if report.FilesAdded == 0 && report.FilesUpdated == 0 && report.FilesRemoved == 0 {
 					a.statusMsg = ""
 				} else {
 					a.statusMsg = fmt.Sprintf("已更新 +%d ~%d -%d", report.FilesAdded, report.FilesUpdated, report.FilesRemoved)
 				}
 			}
-			a.runQueryAsync(true, "")
+			if err != nil && core.AsError(err).Code == core.ErrCodeBusy {
+				time.AfterFunc(time.Second, func() {
+					a.win.Update(func() {
+						if gen == a.currentGen() {
+							a.queueScan(scopeRel)
+						}
+					})
+				})
+			}
+			if a.pendingSelect != "" || a.lastRevision != report.Revision || len(a.cards) == 0 {
+				a.runQueryAsync(true, a.pendingSelect)
+			}
+			a.nextScan()
 		})
 	}()
 }
 
 func (a *desktopApp) clearFilters() {
+	a.org.resetFilter()
 	a.searchQuery = ""
 	a.lastQuery = ""
-	a.searchDirty = false
+
 	a.typeTab = 0
 	a.authorID = ""
+	a.platform = ""
 	a.savePrefs()
 	a.runQueryAsync(true, "")
 }
 
 func (a *desktopApp) kindFilter() string {
+	if a.picker != nil && a.picker.kind != "" {
+		return a.picker.kind
+	}
 	switch a.typeTab {
 	case 1:
 		return core.KindImage
@@ -700,88 +850,166 @@ func (a *desktopApp) kindFilter() string {
 }
 
 func (a *desktopApp) runQueryAsync(reset bool, selectRel string) {
-	if a.activeIdx == nil {
+	if a.activeIdx == nil || a.activeLib == nil {
 		return
 	}
 	cursor := ""
-	if !reset {
-		if a.nextCursor == "" || a.loadingMore {
+	prev := a.previous
+	a.previous = false
+	if prev && len(a.previousPages) > 0 {
+		cursor = a.previousPages[len(a.previousPages)-1]
+	} else if !reset {
+		if a.nextCursor == "" || a.loadingMore || a.loading {
 			return
 		}
 		cursor = a.nextCursor
-		a.loadingMore = true
-	} else {
-		a.loading = true
+	}
+	if a.queryCancel != nil {
+		a.queryCancel()
+	}
+	ctx, cancel := context.WithCancel(a.session)
+	a.queryCancel = cancel
+	a.loading = reset
+	a.loadingMore = !reset
+	if reset {
 		a.nextCursor = ""
+		a.advance = false
 	}
-
 	a.queryGen++
-	qGen := a.queryGen
-	libGen := a.currentGen()
-	idx := a.activeIdx
-	params := core.QueryParams{
-		ScopeRel: a.scopeRel,
-		AuthorID: a.authorID,
-		Keyword:  a.searchQuery,
-		Kind:     a.kindFilter(),
-		SortBy:   a.sortBy,
-		Order:    a.order,
-		Limit:    80,
-		Cursor:   cursor,
+	qGen, gen, idx, lib := a.queryGen, a.currentGen(), a.activeIdx, *a.activeLib
+	params := a.organizeQuery()
+	params.Cursor = cursor
+	if reset {
+		a.org.gridSnapshot = ""
 	}
-
+	if reset && !prev {
+		// Explicit IDs survive filtering; query-wide selections are bound to their filter.
+		if a.org.editing() && !a.org.all {
+			a.org.selectionChanged()
+		} else {
+			a.org.resetSelection()
+		}
+	}
+	a.wg.Add(1)
 	go func() {
-		res, err := idx.QueryCards(a.ctx, params)
-		var folders []core.Folder
-		var authors []core.AuthorSummary
-		var totalCount int64
+		defer a.wg.Done()
+		res, err := idx.QueryCards(ctx, params)
+		var catalog core.Catalog
 		if reset && err == nil {
-			folders, _ = idx.ListFolders(a.ctx, params.ScopeRel)
-			authors, _ = idx.ListAuthors(a.ctx, 40)
-			if a.activeLib != nil {
-				if st, serr := idx.Status(a.ctx, *a.activeLib); serr == nil {
-					totalCount = st.FileCount
-				}
+			catalog, err = a.svc.State.Catalog(ctx, "", "list", core.CatalogRequest{})
+			if err == nil && catalog.Revision != res.MetadataRevision {
+				res, err = idx.QueryCards(ctx, params)
 			}
 		}
 		var initDetail *core.CardDetail
 		if selectRel != "" && err == nil {
-			if d, derr := idx.GetCardByRelPath(a.ctx, selectRel); derr == nil {
-				initDetail = &d
+			if d, e := idx.GetCardByRelPath(ctx, selectRel); e == nil {
+				if _, check := lib.CheckedFile(d.MatchedFile); check == nil {
+					initDetail = &d
+				}
 			}
 		}
-		if a.win == nil {
+		if ctx.Err() != nil {
 			return
 		}
 		a.win.Update(func() {
-			if a.currentGen() != libGen || a.queryGen != qGen {
+			if gen != a.currentGen() || a.queryGen != qGen {
 				return
 			}
 			a.loading = false
 			a.loadingMore = false
 			if err != nil {
+				a.org.gridSnapshot = ""
+				a.org.resetSelection()
+				if reset {
+					a.cards = nil
+					a.closeDetail()
+					a.selectedID = -1
+					a.lastSelID = -1
+				}
+				a.nextCursor = ""
+				if cursor != "" && core.AsError(err).Action == "restart_query" {
+					a.runQueryAsync(true, "")
+					return
+				}
 				a.errMsg = core.AsError(err).Message
 				return
 			}
+			if !reset && a.lastRevision != res.Revision {
+				a.runQueryAsync(true, "")
+				return
+			}
+			a.lastRevision = res.Revision
 			if reset {
+				a.errMsg = ""
+				a.org.catalog = catalog
+				a.org.gridSnapshot = res.Snapshot
+				a.org.loaded = params
+				a.org.loaded.Cursor = ""
+				a.pageStarts = []string{cursor}
+				if prev {
+					a.previousPages = a.previousPages[:len(a.previousPages)-1]
+				} else {
+					a.previousPages = nil
+				}
 				a.cards = res.Items
-				a.folders = folders
-				a.authors = authors
-				a.totalFileCount = totalCount
+				if len(a.cards) == 0 && initDetail == nil {
+					a.closeDetail()
+				}
+				a.gridState = ui.GridState{}
 				a.selectedID = -1
 				a.lastSelID = -1
-				a.syncAutoSidebar()
 			} else {
+				a.pageStarts = append(a.pageStarts, cursor)
 				a.cards = append(a.cards, res.Items...)
+				if len(a.pageStarts) > 5 {
+					a.previousPages = append(a.previousPages, a.pageStarts[0])
+					a.pageStarts = a.pageStarts[1:]
+					a.cards = append([]core.Card(nil), a.cards[80:]...)
+					a.selectedID = max(-1, a.selectedID-80)
+					a.lastSelID = a.selectedID
+					a.gridState.ScrollIntoView(max(0, len(a.cards)-81))
+				}
 			}
 			a.nextCursor = res.NextCursor
 			if initDetail != nil {
-				a.showDetail(initDetail.Card)
-			} else if selectRel != "" {
-				a.scopeRel = selectRel
-				a.savePrefs()
-				a.runQueryAsync(true, "")
+				a.pendingSelect = ""
+				a.showDetailMode(initDetail.Card, initDetail.Card.MotionFile != nil && initDetail.MatchedFile.ID == initDetail.Card.MotionFile.ID)
+			} else if selectRel != "" && !a.scanning && len(a.dirty) == 0 {
+				a.pendingSelect = ""
+				a.errMsg = "未找到所选文件，请检查文件或刷新索引"
 			}
+			if a.advance {
+				a.advance = false
+				if len(res.Items) > 0 {
+					a.selectedID = len(a.cards) - len(res.Items)
+					a.lastSelID = a.selectedID
+					if !a.org.editing() {
+						if a.org.open && a.picker != nil {
+							a.org.open = false
+						}
+						a.showDetail(a.cards[a.selectedID])
+					}
+				}
+			}
+		})
+		if !reset || err != nil {
+			return
+		}
+		folders, _ := idx.ListFolders(ctx, params.ScopeRel)
+		authors, _ := idx.ListAuthors(ctx, 40)
+		st, _ := idx.Status(ctx, lib)
+		if ctx.Err() != nil {
+			return
+		}
+		a.win.Update(func() {
+			if gen != a.currentGen() || a.queryGen != qGen {
+				return
+			}
+			a.folders = folders
+			a.authors = authors
+			a.totalFileCount = st.FileCount
+			a.syncAutoSidebar()
 		})
 	}()
 }
@@ -805,7 +1033,9 @@ func (a *desktopApp) stepSelection(delta int) {
 	}
 	if next >= len(a.cards) {
 		if a.nextCursor != "" {
+			a.advance = true
 			a.runQueryAsync(false, "")
+			return
 		}
 		next = len(a.cards) - 1
 	}
@@ -816,24 +1046,21 @@ func (a *desktopApp) stepSelection(delta int) {
 	}
 }
 
-func (a *desktopApp) showDetail(card core.Card) {
+func (a *desktopApp) showDetail(card core.Card) { a.showDetailMode(card, false) }
+func (a *desktopApp) showDetailMode(card core.Card, motion bool) {
 	a.stopPlayer()
 	cardCopy := card
 	a.detailCard = &cardCopy
-	a.showMotion = false
+	a.showMotion = motion
 	a.previewBmp = nil
 	a.previewErr = ""
 	a.detailRcpt = nil
 
-	if a.activeLib != nil {
-		if rcpts, err := a.svc.State.ListReceipts(a.ctx, a.activeLib.ID, card.PrimaryFile.RelPath, "", 20); err == nil {
-			a.detailRcpt = rcpts
-		}
-	}
 	a.loadActiveDetailMedia()
 }
 
 func (a *desktopApp) closeDetail() {
+	a.detailSeq++
 	a.stopPlayer()
 	a.detailCard = nil
 	a.lightbox = false
@@ -859,7 +1086,7 @@ func (a *desktopApp) activeTargetFile() (core.FileRecord, string, error) {
 	if a.showMotion && a.detailCard.MotionFile != nil {
 		target = *a.detailCard.MotionFile
 	}
-	abs, _, err := core.ResolveWithinRoot(a.activeLib.RootPath, target.RelPath)
+	abs, err := a.activeLib.CheckedFile(target)
 	return target, abs, err
 }
 
@@ -868,6 +1095,7 @@ func (a *desktopApp) loadActiveDetailMedia() {
 		return
 	}
 	a.stopPlayer()
+	a.detailSeq++
 	a.previewBmp = nil
 	a.previewErr = ""
 
@@ -877,6 +1105,27 @@ func (a *desktopApp) loadActiveDetailMedia() {
 		return
 	}
 
+	seq, gen, idx, lib, ctx := a.detailSeq, a.currentGen(), a.activeIdx, *a.activeLib, a.session
+	a.detailRcpt = nil
+	a.previewKey = target.ID + ":" + target.Version
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		d, e := idx.GetCardByRelPath(ctx, target.RelPath)
+		receipts, _ := a.svc.State.ListReceipts(ctx, lib.ID, target.RelPath, "", 20)
+		if ctx.Err() != nil {
+			return
+		}
+		a.win.Update(func() {
+			if gen == a.currentGen() && seq == a.detailSeq && a.detailCard != nil {
+				a.detailRcpt = receipts
+				if e == nil && d.Card.ID == a.detailCard.ID {
+					a.detailCard.Post = d.Card.Post
+					a.detailCard.Metadata = d.Card.Metadata
+				}
+			}
+		})
+	}()
 	if target.Kind == core.KindVideo {
 		p, err := video.Open(abs)
 		if err != nil {
@@ -888,25 +1137,11 @@ func (a *desktopApp) loadActiveDetailMedia() {
 		return
 	}
 
-	if target.Kind == core.KindGIF {
-		data, err := os.ReadFile(abs)
-		if err == nil {
-			if dec, derr := ui.NewGIFDecoder(data); derr == nil {
-				if p, perr := ui.NewVideoPlayer(dec); perr == nil {
-					p.SetLoop(true).SetMuted(true)
-					a.player = p
-					a.playerKey = target.ID + ":" + target.Version
-					return
-				}
-			}
-		}
-	}
-
 	a.previewKey = target.ID + ":" + target.Version
 	job := thumbJob{
-		gen:       a.currentGen(),
-		libID:     a.activeLib.ID,
-		rootPath:  a.activeLib.RootPath,
+		gen:   a.currentGen(),
+		libID: a.activeLib.ID,
+		lib:   *a.activeLib, seq: a.detailSeq,
 		fileID:    target.ID,
 		relPath:   target.RelPath,
 		version:   target.Version,
@@ -914,14 +1149,34 @@ func (a *desktopApp) loadActiveDetailMedia() {
 		maxEdge:   core.DefaultPreviewSize,
 		isPreview: true,
 	}
+	// Only the latest selection can consume the next preview slot.
+	select {
+	case <-a.previewJobs:
+	default:
+	}
 	select {
 	case a.previewJobs <- job:
-	default:
+	case <-a.ctx.Done():
 	}
 }
 
 func (a *desktopApp) view(c *ui.Context) {
 	p := applyAppTheme(c)
+	if a.activeLib != nil && a.picker == nil && !a.org.busy && !c.FocusTakesText() {
+		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyT) {
+			a.openOrganizer(1)
+		}
+		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyF) {
+			a.openOrganizer(0)
+		}
+		if a.org.editing() && c.Shortcut(ui.Cmd, ui.KeyA) {
+			a.org.resetSelection()
+			a.org.all = true
+		}
+		if a.org.editing() && a.org.undo != "" && c.Shortcut(ui.Cmd, ui.KeyZ) {
+			a.runEdit("undo")
+		}
+	}
 
 	if a.detailCard != nil && c.Shortcut(0, ui.KeyEscape) {
 		if a.lightbox {
@@ -944,28 +1199,35 @@ func (a *desktopApp) view(c *ui.Context) {
 		}
 	}
 
-	if a.searchQuery != a.lastQuery {
-		a.lastQuery = a.searchQuery
-		a.lastSearchAt = time.Now()
-		a.searchDirty = true
-	}
-	if a.searchDirty && time.Since(a.lastSearchAt) >= 180*time.Millisecond {
-		a.searchDirty = false
-		a.runQueryAsync(true, "")
-	}
-
 	ui.Column(c).Fill().Background(p.canvas).Children(func() {
 		if a.lightbox && a.detailCard != nil {
 			a.viewDetail(c, p, true)
 			return
 		}
 		a.viewToolbar(c, p)
+		if a.picker != nil {
+			a.viewPicker(c, p)
+		}
+		w, h := c.Size()
+		if w < 620 && a.org.open && a.activeLib != nil {
+			if a.org.tab != 2 {
+				ui.Column(c).FillWidth().Height(min(285, h*0.42)).Children(func() { a.viewMain(c, p) })
+			}
+			ui.Column(c).Grow(1).FillWidth().Children(func() { a.organizerPanel(c, p) })
+			return
+		}
+		if w < 620 && a.detailCard != nil {
+			a.viewDetail(c, p, false)
+			return
+		}
 		ui.Row(c).Grow(1).FillWidth().Children(func() {
-			if a.sidebarOpen && a.activeLib != nil {
+			if a.sidebarOpen && a.activeLib != nil && (!a.org.open || w > 1040) {
 				a.viewSidebar(c, p)
 			}
 			a.viewMain(c, p)
-			if a.detailCard != nil {
+			if a.org.open && a.activeLib != nil {
+				a.organizerPanel(c, p)
+			} else if a.detailCard != nil {
 				a.viewDetail(c, p, false)
 			}
 		})
@@ -1021,6 +1283,7 @@ func (a *desktopApp) buildLibraryMenu(m *ui.Menu, lib core.Library) {
 }
 
 func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
+	w, _ := c.Size()
 	ui.Row(c).Height(52).FillWidth().AlignItems(ui.Center).Padding(0, 14).Gap(10).
 		Background(p.surface).BorderWidth(0, 0, 1, 0).BorderColor(p.border).Children(func() {
 
@@ -1036,17 +1299,31 @@ func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
 				a.sidebarOpen = !a.sidebarOpen
 				a.sidebarTouched = true
 			}
-			ui.Text(c, a.activeLib.Name).FontSize(14).FontWeight(600).TextColor(p.text).SingleLine().Tooltip(a.activeLib.RootPath)
+			ui.Text(c, shortName(a.activeLib.Name)).FontSize(14).FontWeight(600).TextColor(p.text).SingleLine().Tooltip(a.activeLib.RootPath)
 		} else {
 			kubai.Images().View(c, kubai.Options{Size: 20, NoShadow: true})
 			ui.Text(c, "媒体库").FontSize(14).FontWeight(600).TextColor(p.text)
 		}
 
 		// Center controls only when a library has content or an active filter
-		if a.activeLib != nil && (a.totalFileCount > 0 || a.searchQuery != "" || a.typeTab != 0 || a.authorID != "") {
+		if w >= 470 && a.activeLib != nil && (a.totalFileCount > 0 || a.searchQuery != "" || a.typeTab != 0 || a.authorID != "") {
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(0, 0, 0, 8).Children(func() {
-				ui.SearchField(c.Key("search"), &a.searchQuery).Placeholder("搜索…").Width(200).Height(ctrlHeight)
-				if segTabs(c, p, "kind", &a.typeTab, "全部", "图片", "GIF", "视频") {
+				ui.SearchField(c.Key("search"), &a.searchQuery).Placeholder("搜索…").Width(min(200, max(98, w-430))).Height(ctrlHeight)
+				if a.searchQuery != a.lastQuery {
+					a.lastQuery = a.searchQuery
+					if a.searchTimer != nil {
+						a.searchTimer.Stop()
+					}
+					gen, q := a.currentGen(), a.searchQuery
+					a.searchTimer = time.AfterFunc(180*time.Millisecond, func() {
+						a.win.Update(func() {
+							if a.currentGen() == gen && a.searchQuery == q {
+								a.runQueryAsync(true, "")
+							}
+						})
+					})
+				}
+				if w >= 1030 && (a.picker == nil || a.picker.kind == "") && segTabs(c, p, "kind", &a.typeTab, "全部", "图片", "GIF", "视频") {
 					a.savePrefs()
 					a.runQueryAsync(true, "")
 				}
@@ -1056,6 +1333,15 @@ func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
 		ui.Spacer(c)
 
 		if a.activeLib != nil {
+			if secondaryBtn(c, p, "organize", nil, "标签与筛选", "智能集合与素材整理").Clicked() {
+				if a.org.open {
+					a.org.open = false
+				} else if a.detailCard != nil && a.picker == nil {
+					a.openOrganizer(1)
+				} else {
+					a.openOrganizer(0)
+				}
+			}
 			if a.scanning || a.importing {
 				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Spinner(c)
@@ -1070,7 +1356,7 @@ func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
 				})
 			}
 
-			if a.totalFileCount > 0 {
+			if w >= 760 && a.totalFileCount > 0 {
 				sortLabel := map[string]string{"time": "时间", "name": "名称", "size": "大小"}[a.sortBy]
 				sortTrigger := ui.Row(c.Key("sort-menu")).Height(ctrlHeight).Center().AlignItems(ui.Center).Gap(4).Padding(0, 10).
 					Radius(ctrlRadius).Background(p.surface).Border(1, p.border).Cursor(ui.CursorPointer).Tooltip("排序方式")
@@ -1084,11 +1370,14 @@ func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
 					lineIcon(c, line.ChevronDown(), 13, p.caption)
 				})
 
-				if primaryBtn(c, p, "import-tb", line.Plus(), "导入", "添加图片或视频到当前目录") {
+				if a.picker == nil && primaryBtn(c, p, "import-tb", line.Plus(), "导入", "添加图片或视频到当前目录") {
 					a.pickAndImportFiles()
 				}
 			}
 
+			if a.picker != nil {
+				return
+			}
 			moreBtn := iconBtn(c, p, "more-menu", line.MoreHorizontal(), 16, p.textMuted, "更多操作")
 			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
 				a.buildLibraryMenu(m, *a.activeLib)
@@ -1106,7 +1395,7 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 				// Libraries section
 				ui.Column(c).FillWidth().Gap(3).Children(func() {
 					sectionLabel(c, p, "目录", func() {
-						if miniIconBtn(c, p, "add-lib", line.FolderPlus(), 13, p.textMuted, "挂载其他目录") {
+						if a.picker == nil && miniIconBtn(c, p, "add-lib", line.FolderPlus(), 13, p.textMuted, "挂载其他目录") {
 							a.pickAndAddLibrary()
 						}
 					})
@@ -1132,6 +1421,9 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 								}
 								a.startScan("")
 							}
+							if a.picker != nil {
+								return
+							}
 							m.Separator()
 							if m.Item("移除此登记").Disabled(a.scanning).Chosen() {
 								pendingForget = libCopy.ID
@@ -1153,6 +1445,7 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 							if a.authorID != "" {
 								if miniIconBtn(c, p, "clr-author", line.X(), 11, p.caption, "显示全部") {
 									a.authorID = ""
+									a.platform = ""
 									a.runQueryAsync(true, "")
 								}
 							}
@@ -1164,12 +1457,14 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 							if strings.TrimSpace(name) == "" {
 								name = au.AuthorID
 							}
-							active := a.authorID == au.AuthorID
-							if navRow(c, p, "au-"+au.AuthorID, line.User(), name, strconv.Itoa(au.PostCount), active, false).Clicked() {
+							active := a.authorID == au.AuthorID && a.platform == au.Platform
+							if navRow(c, p, "au-"+au.Platform+":"+au.AuthorID, line.User(), name, strconv.Itoa(au.PostCount), active, false).Clicked() {
 								if active {
 									a.authorID = ""
+									a.platform = ""
 								} else {
 									a.authorID = au.AuthorID
+									a.platform = au.Platform
 								}
 								a.runQueryAsync(true, "")
 							}
@@ -1219,7 +1514,7 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 	mainEl := ui.Column(c).Grow(1).FillHeight().Background(p.canvas)
 
 	dragOver := false
-	if a.activeLib != nil {
+	if a.activeLib != nil && a.picker == nil {
 		if files := mainEl.DroppedFiles(); len(files) > 0 {
 			a.importFilesAsync(files)
 		}
@@ -1228,8 +1523,20 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 
 	mainEl.Children(func() {
 		// Compact filter/error strip only when actually active
-		if a.scopeRel != "" || a.authorID != "" || a.errMsg != "" || (a.statusMsg != "" && !a.scanning && !a.importing) {
+		showError := a.errMsg != "" && !a.org.open
+		showStatus := a.statusMsg != "" && !a.scanning && !a.importing && a.errMsg == ""
+		if a.org.collection != "" || a.org.rule() != nil || a.scopeRel != "" || a.authorID != "" || showError || showStatus {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(10, 16, 0, 16).Gap(8).Children(func() {
+				if a.org.collection != "" || a.org.rule() != nil {
+					title := a.org.entry(a.org.collection).Name
+					if title == "" {
+						title = "组合筛选"
+					}
+					if filterChip(c, p, "chip-rules", line.Folder(), shortName(title)) {
+						a.org.resetFilter()
+						a.runQueryAsync(true, "")
+					}
+				}
 				if a.scopeRel != "" {
 					if filterChip(c, p, "chip-scope", line.Folder(), a.scopeRel) {
 						a.scopeRel = ""
@@ -1240,13 +1547,14 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 				if a.authorID != "" {
 					if filterChip(c, p, "chip-author", line.User(), a.authorID) {
 						a.authorID = ""
+						a.platform = ""
 						a.runQueryAsync(true, "")
 					}
 				}
-				if a.statusMsg != "" && !a.scanning && !a.importing {
+				if showStatus {
 					ui.Text(c, a.statusMsg).FontSize(11).TextColor(p.caption).SingleLine()
 				}
-				if a.errMsg != "" {
+				if showError {
 					ui.Text(c, a.errMsg).FontSize(11).TextColor(p.danger).SingleLine()
 				}
 			})
@@ -1282,7 +1590,7 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 						return
 					}
 
-					filtered := a.searchQuery != "" || a.typeTab != 0 || a.authorID != ""
+					filtered := a.org.collection != "" || a.org.rule() != nil || a.searchQuery != "" || a.typeTab != 0 || a.authorID != ""
 					if filtered && a.totalFileCount > 0 {
 						filterName := map[int]string{1: "图片", 2: "GIF", 3: "视频"}[a.typeTab]
 						title := "没有符合条件的内容"
@@ -1301,6 +1609,10 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 						return
 					}
 
+					if a.picker != nil {
+						ui.Text(c, "此处没有可选素材").TextColor(p.textMuted)
+						return
+					}
 					// Serene single drop-zone card for blank library
 					ui.Column(c).Width(420).Center().AlignItems(ui.Center).Padding(40, 32).Gap(10).
 						Radius(14).Background(p.surface).Border(1.5, p.borderDash).BorderStyle(ui.BorderDashed).
@@ -1324,18 +1636,50 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 
 			// Gallery grid
 			ui.Column(c).Fill().Padding(16).Gap(12).Children(func() {
-				a.gridState.Key = func(i int) any { return a.cards[i].ID }
+				a.gridState.Key = func(i int) any { return a.cards[i].MediaID }
+				if a.org.editing() && !a.org.busy {
+					a.gridState.Selection = &a.org.selected
+				} else {
+					a.gridState.Selection = nil
+				}
 				a.gridState.Label = func(i int) string { return a.cards[i].Title }
 				a.gridState.Selected = &a.selectedID
 
-				ui.GridView(c, &a.gridState, len(a.cards), 178, 206, func(i int) {
+				cells := map[string]ui.Rect{}
+				var down bool
+				var dx, dy float32
+				clicked := -1
+				var mods ui.Modifiers
+				height := float32(206)
+				if w, h := c.Size(); w < 620 && a.org.open {
+					height = max(110, min(186, h*0.42-124))
+				}
+				grid := ui.GridView(c, &a.gridState, len(a.cards), 178, height, func(i int) {
 					card := a.cards[i]
 					a.enqueueThumb(card)
+					if i >= len(a.cards)-8 && a.nextCursor != "" && !a.loadingMore && !a.loading {
+						a.runQueryAsync(false, "")
+					}
 					key := thumbCacheKey(card.PrimaryFile.ID, card.PrimaryFile.Version)
 					bmp := a.thumbs[key]
 					selected := a.detailCard != nil && a.detailCard.ID == card.ID
+					if a.org.editing() {
+						selected = a.org.selected.Has(card.MediaID) != a.org.all
+					}
 
 					cardEl := ui.Column(c).Fill().Padding(6).Gap(6).Radius(10).Background(p.surface).Cursor(ui.CursorPointer)
+					if a.org.editing() {
+						cells[card.MediaID] = cardEl.Bounds()
+						if !a.org.busy {
+							if x, y, held := cardEl.Dragged(); held {
+								dx, dy, down = x, y, true
+							}
+							if cardEl.Clicked() {
+								clicked = i
+								mods = cardEl.ClickModifiers()
+							}
+						}
+					}
 					if selected {
 						cardEl.Border(2, p.accent)
 					} else {
@@ -1377,7 +1721,19 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 						})
 
 						ui.Column(c).FillWidth().Padding(0, 2).Gap(1).Children(func() {
-							ui.Text(c, card.Title).FontSize(12).FontWeight(500).TextColor(p.text).SingleLine()
+							title := card.Title
+							if card.Favorite {
+								title = "♥  " + title
+							}
+							if a.picker != nil {
+								for n, item := range a.picker.chosen {
+									if item.LibraryID == a.activeLib.ID && (item.RelPath == card.PrimaryFile.RelPath || card.MotionFile != nil && item.RelPath == card.MotionFile.RelPath) {
+										title = fmt.Sprintf("✓ %d  %s", n+1, title)
+										break
+									}
+								}
+							}
+							ui.Text(c, title).FontSize(12).FontWeight(500).TextColor(p.text).SingleLine()
 							ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 								ui.Text(c, card.DisplayTime).FontSize(10).TextColor(p.caption).SingleLine().Grow(1)
 								ui.Text(c, formatBytes(card.Size)).FontSize(10).TextColor(p.caption).SingleLine()
@@ -1386,13 +1742,32 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 					})
 				}).Grow(1).Gap(14)
 
+				if a.org.editing() && !a.org.busy {
+					if grid.Changed() {
+						a.org.selectionChanged()
+					}
+					if clicked >= 0 && !a.org.boxDragged {
+						a.clickOrganizeCard(clicked, mods)
+						grid.Focus()
+					}
+					a.org.dragSelect(c, p, grid, cells, dx, dy, down)
+				}
 				if a.selectedID != a.lastSelID {
 					a.lastSelID = a.selectedID
-					if a.selectedID >= 0 && a.selectedID < len(a.cards) {
+					if !a.org.editing() && a.selectedID >= 0 && a.selectedID < len(a.cards) {
+						if a.org.open {
+							a.org.open = false
+						}
 						a.showDetail(a.cards[a.selectedID])
 					}
 				}
 
+				if len(a.previousPages) > 0 && !a.loading && !a.loadingMore {
+					if secondaryBtn(c, p, "previous", line.ChevronLeft(), "上一页", "").Clicked() {
+						a.previous = true
+						a.runQueryAsync(true, "")
+					}
+				}
 				if a.nextCursor != "" {
 					ui.Row(c).Center().Padding(4).Children(func() {
 						if secondaryBtn(c, p, "load-more", line.ChevronRight(), "加载更多", "").Clicked() && !a.loadingMore {
@@ -1422,7 +1797,13 @@ func (a *desktopApp) viewDetail(c *ui.Context, p appPalette, full bool) {
 	if full {
 		panel.Fill()
 	} else {
-		panel.Width(368).BorderWidth(0, 0, 0, 1).BorderColor(p.border)
+		w, _ := c.Size()
+		if w < 620 {
+			panel.FillWidth()
+		} else {
+			panel.Width(368)
+		}
+		panel.BorderWidth(0, 0, 0, 1).BorderColor(p.border)
 	}
 
 	panel.Children(func() {
@@ -1558,9 +1939,34 @@ func (a *desktopApp) viewDetail(c *ui.Context, p appPalette, full bool) {
 			ui.Scroll(c).Grow(1).Children(func() {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(8).Background(p.canvas).Children(func() {
-						metaRow(c, p, line.File(), filepath.ToSlash(card.PrimaryFile.RelPath))
-						metaRow(c, p, line.HardDrive(), fmt.Sprintf("%s · %s", strings.ToUpper(card.Kind), formatBytes(card.Size)))
+						target := card.PrimaryFile
+						if a.showMotion && card.MotionFile != nil {
+							target = *card.MotionFile
+						}
+						metaRow(c, p, line.File(), filepath.ToSlash(target.RelPath))
+						metaRow(c, p, line.HardDrive(), fmt.Sprintf("%s · %s", strings.ToUpper(target.Kind), formatBytes(target.Size)))
 						metaRow(c, p, line.Clock(), card.DisplayTime)
+						var labels []string
+						if card.Favorite {
+							labels = append(labels, "♥ 收藏")
+						}
+						if card.Rating > 0 {
+							labels = append(labels, strings.Repeat("★", card.Rating))
+						}
+						for _, id := range card.TagIDs {
+							if name := a.org.entry(id).Name; name != "" {
+								labels = append(labels, name)
+							}
+						}
+						if len(labels) > 0 {
+							ui.Text(c, strings.Join(labels, "  ·  ")).FontSize(12).TextColor(p.selInk)
+						}
+						if card.Note != "" {
+							ui.Text(c, card.Note).FontSize(12).TextColor(p.textMuted)
+						}
+						if a.picker == nil && linkBtn(c, p, "edit-card", nil, "编辑标签与评分") {
+							a.openOrganizer(1)
+						}
 					})
 
 					if card.Post != nil {
@@ -1620,17 +2026,33 @@ func formatBytes(n int64) string {
 func main() {
 	rootFlag := flag.String("root", "", "initial root directory to register/open")
 	selectFlag := flag.String("select", "", "initial relative path to select")
+	collection := flag.String("collection", "", "smart collection id")
+	pick := flag.Bool("pick", false, "return selection")
+	kind := flag.String("type", "", "picker filter")
+	limit := flag.Int("max", 1, "selection limit")
 	flag.Parse()
+	if !*pick && !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
 
+	go warmGraphics()
 	app, err := newDesktopApp(*rootFlag, *selectFlag)
 	if err != nil {
 		log.Fatal(err)
 	}
+	app.initCollection = *collection
 	defer app.shutdown()
+	title := "媒体库"
+	if *pick {
+		title = "选择媒体素材"
+		app.picker = &pickerState{kind: *kind, limit: *limit}
+	} else {
+		mygo.App.OnSecondInstance(app.receiveOpen)
+	}
 
 	mygo.App.WhenReady(func() {
 		app.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:   "媒体库",
+			Title:   title,
 			Width:   1240,
 			Height:  800,
 			Content: ui.View(app.view),
@@ -1644,5 +2066,8 @@ func main() {
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
+	}
+	if app.picker != nil {
+		app.picker.writeResult()
 	}
 }

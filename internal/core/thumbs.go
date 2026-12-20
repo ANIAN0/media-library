@@ -3,26 +3,31 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	_ "golang.org/x/image/bmp"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
-	_ "image/png"
+	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
 
 const (
-	thumbAlgoVersion   = "v2"
+	thumbAlgoVersion   = "v3"
 	maxDecodePixels    = 80_000_000 // Guard against huge decompression bombs
 	DefaultThumbSize   = 320
 	DefaultPreviewSize = 1600
 )
 
-// ThumbCache stores derived JPEG thumbnails in the private application cache directory.
+// ThumbCache stores derived thumbnails in the private application cache directory.
 // Never writes into the user's media root.
 type ThumbCache struct {
 	rootDir string
@@ -40,18 +45,23 @@ func (tc *ThumbCache) PathFor(fileID, version string, maxEdge int) string {
 	return filepath.Join(tc.rootDir, key[:2], key+".jpg")
 }
 
-// GetOrCreate returns the cached JPEG thumbnail path for an image, GIF, or video file.
+// GetOrCreate returns the cached thumbnail path for an image, GIF, or video file.
 // Uses bounded header inspection, negative caching (.failed), and atomic temp-file publish.
 func (tc *ThumbCache) GetOrCreate(absSource, fileID, version, kind string, maxEdge int) (string, error) {
 	if maxEdge <= 0 {
 		maxEdge = DefaultThumbSize
 	}
 	dst := tc.PathFor(fileID, version, maxEdge)
+	ext := strings.ToLower(filepath.Ext(absSource))
+	preserveAlpha := ext == ".png" || ext == ".webp" || ext == ".gif"
+	if preserveAlpha {
+		dst = strings.TrimSuffix(dst, ".jpg") + ".png"
+	}
 	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
 		return dst, nil
 	}
 	failedMarker := dst + ".failed"
-	if _, err := os.Stat(failedMarker); err == nil {
+	if st, err := os.Stat(failedMarker); err == nil && time.Since(st.ModTime()) < time.Minute {
 		return "", NewError(ErrCodePathInvalid, ExitInternal, false, "skip_thumb", "该文件缩略图先前生成失败", nil)
 	}
 
@@ -62,7 +72,7 @@ func (tc *ThumbCache) GetOrCreate(absSource, fileID, version, kind string, maxEd
 	if kind == KindVideo {
 		img, err = extractVideoThumb(absSource, maxEdge)
 	} else {
-		img, err = decodeImageBounded(absSource)
+		img, err = decodeImageBounded(absSource, maxEdge)
 	}
 	if err != nil {
 		_ = os.MkdirAll(filepath.Dir(dst), 0o700)
@@ -70,16 +80,25 @@ func (tc *ThumbCache) GetOrCreate(absSource, fileID, version, kind string, maxEd
 		return "", err
 	}
 
-	out := resizeFit(img, maxEdge)
+	out := img
+	if kind == KindVideo {
+		out = resizeFit(img, maxEdge)
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", err
 	}
-	tmp := dst + ".tmp." + strconv.Itoa(os.Getpid())
-	tf, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tf, err := os.CreateTemp(filepath.Dir(dst), ".thumb-*.tmp")
 	if err != nil {
 		return "", err
 	}
-	if err := jpeg.Encode(tf, out, &jpeg.Options{Quality: 84}); err != nil {
+	tmp := tf.Name()
+	if preserveAlpha {
+		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+		err = encoder.Encode(tf, out)
+	} else {
+		err = jpeg.Encode(tf, out, &jpeg.Options{Quality: 84})
+	}
+	if err != nil {
 		_ = tf.Close()
 		_ = os.Remove(tmp)
 		return "", err
@@ -104,29 +123,54 @@ func (tc *ThumbCache) ClearFailed(fileID, version string, maxEdge int) {
 	if maxEdge <= 0 {
 		maxEdge = DefaultThumbSize
 	}
-	_ = os.Remove(tc.PathFor(fileID, version, maxEdge) + ".failed")
+	p := tc.PathFor(fileID, version, maxEdge)
+	_ = os.Remove(p + ".failed")
+	_ = os.Remove(strings.TrimSuffix(p, ".jpg") + ".png.failed")
 }
 
-func decodeImageBounded(absSource string) (image.Image, error) {
+// Small images can decode in parallel. A large frame gets the budget to itself.
+var decodeLock sync.RWMutex
+
+func decodeImageBounded(absSource string, edge int) (image.Image, error) {
 	cfgFile, err := os.Open(absSource)
 	if err != nil {
 		return nil, err
 	}
-	cfg, _, cfgErr := image.DecodeConfig(cfgFile)
-	_ = cfgFile.Close()
+	cfg, format, cfgErr := image.DecodeConfig(cfgFile)
+	defer cfgFile.Close()
 	if cfgErr != nil {
 		return nil, cfgErr
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxDecodePixels {
 		return nil, NewError(ErrCodePathInvalid, ExitInternal, false, "skip_preview", "图片尺寸超出安全解码预算", nil)
 	}
-	srcFile, err := os.Open(absSource)
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	bytesPerPixel := int64(8)
+	if format == "jpeg" {
+		bytesPerPixel = 4
+	}
+	if pixels*bytesPerPixel > 320<<20 {
+		return nil, NewError(ErrCodePathInvalid, ExitInternal, false, "open_external", "图片解码超出内存预算", nil)
+	}
+	if pixels*bytesPerPixel > 40<<20 {
+		decodeLock.Lock()
+		defer decodeLock.Unlock()
+	} else {
+		decodeLock.RLock()
+		defer decodeLock.RUnlock()
+	}
+	if _, err = cfgFile.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	orientation := jpegOrientation(cfgFile)
+	if _, err = cfgFile.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	img, _, err := image.Decode(cfgFile)
 	if err != nil {
 		return nil, err
 	}
-	defer srcFile.Close()
-	img, _, err := image.Decode(srcFile)
-	return img, err
+	return resizeFit(oriented(img, orientation), edge), nil
 }
 
 func resizeFit(src image.Image, maxEdge int) image.Image {

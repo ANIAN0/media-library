@@ -2,11 +2,14 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -23,14 +26,16 @@ func ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcP
 	if lib.State == "offline" {
 		return ImportReport{}, NewError(ErrCodeRootOffline, ExitPathOrRegistry, true, "reconnect_root", "库目录不可访问，无法导入", nil)
 	}
-	destDir, _, err := ResolveWithinRoot(lib.RootPath, scopeRel)
+	destDir, err := lib.CheckedPath(scopeRel)
 	if err != nil {
 		return ImportReport{}, err
 	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	dest, err := os.OpenRoot(destDir)
+	if err != nil {
 		return ImportReport{}, NewError(ErrCodeInternal, ExitInternal, false, "check_permission", "无法访问目标目录", err)
 	}
 
+	defer dest.Close()
 	var rep ImportReport
 	for _, src := range srcPaths {
 		select {
@@ -42,6 +47,10 @@ func ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcP
 
 		cleanSrc := filepath.Clean(strings.TrimSpace(src))
 		if cleanSrc == "" {
+			continue
+		}
+		if err := checkLocalPath(cleanSrc); err != nil {
+			rep.Errors = append(rep.Errors, err.Error())
 			continue
 		}
 		info, err := os.Lstat(cleanSrc)
@@ -63,8 +72,7 @@ func ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcP
 			continue
 		}
 
-		dstPath := uniqueDestPath(destDir, base)
-		if err := copyFileAtomic(cleanSrc, dstPath); err != nil {
+		if err := copyFileAtomic(ctx, cleanSrc, dest, base, "", nil); err != nil {
 			rep.Errors = append(rep.Errors, fmt.Sprintf("复制失败 (%s): %v", base, err))
 			continue
 		}
@@ -73,47 +81,80 @@ func ImportFilesToFolder(ctx context.Context, lib Library, scopeRel string, srcP
 	return rep, nil
 }
 
-func uniqueDestPath(dir, filename string) string {
-	candidate := filepath.Join(dir, filename)
-	if _, err := os.Stat(candidate); os.IsNotExist(err) {
-		return candidate
-	}
-	ext := filepath.Ext(filename)
-	stem := strings.TrimSuffix(filename, ext)
-	for i := 1; i < 10000; i++ {
-		name := fmt.Sprintf("%s (%d)%s", stem, i, ext)
-		p := filepath.Join(dir, name)
-		if _, err := os.Stat(p); os.IsNotExist(err) {
-			return p
-		}
-	}
-	return filepath.Join(dir, stem+"_"+strconv.FormatInt(int64(os.Getpid()), 10)+ext)
-}
-
-func copyFileAtomic(src, dst string) error {
+// Never reuse a downloader's .part or replace a concurrent writer's target.
+// Linking the fully written, same-directory temp file publishes without replacement.
+func copyFileAtomic(ctx context.Context, src string, dest *os.Root, base, expected string, published *string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-
-	tmp := dst + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	info, err := in.Stat()
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+	if !info.Mode().IsRegular() {
+		return errors.New("源文件不可用")
+	}
+	tmp := ".media-" + rand.Text() + ".part"
+	out, err := dest.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
 		return err
 	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
+	defer dest.Remove(tmp)
+	defer out.Close()
+	var writer io.Writer = out
+	digest := sha256.New()
+	if expected != "" {
+		writer = io.MultiWriter(out, digest)
+	}
+	buf := make([]byte, 256<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			if _, err = writer.Write(buf[:n]); err != nil {
+				return err
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if err = out.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+	after, err := in.Stat()
+	if err != nil {
 		return err
 	}
-	return nil
+	if info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		return errors.New("复制期间源文件已变化")
+	}
+	if expected != "" && hex.EncodeToString(digest.Sum(nil)) != expected {
+		return errors.New("复制期间源文件内容变化")
+	}
+	ext := filepath.Ext(base)
+	for i := 0; i < 10000; i++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		name := base
+		if i > 0 {
+			name = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(base, ext), i, ext)
+		}
+		err = dest.Link(tmp, name)
+		if err == nil && published != nil {
+			*published = name
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return errors.New("同名文件过多")
 }

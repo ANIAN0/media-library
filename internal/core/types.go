@@ -18,6 +18,7 @@ const (
 
 // Library represents a registered local media root.
 type Library struct {
+	identity   string
 	ID         string   `json:"id"`
 	RootPath   string   `json:"rootPath"`
 	Name       string   `json:"name"`
@@ -39,18 +40,21 @@ type Folder struct {
 
 // FileRecord represents an indexed media file on disk.
 type FileRecord struct {
-	ID        string `json:"id"`
-	FolderID  string `json:"folderId"`
-	RelPath   string `json:"relPath"`
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	Size      int64  `json:"size"`
-	MtimeNS   int64  `json:"mtimeNs,string"`
-	Version   string `json:"version"`
-	Width     int    `json:"width,omitempty"`
-	Height    int    `json:"height,omitempty"`
+	identity  string
+	FileRef   string  `json:"fileRef,omitempty"`
+	AssetID   string  `json:"assetId,omitempty"`
+	ID        string  `json:"id"`
+	FolderID  string  `json:"folderId"`
+	RelPath   string  `json:"relPath"`
+	Name      string  `json:"name"`
+	Kind      string  `json:"kind"`
+	Size      int64   `json:"size"`
+	MtimeNS   int64   `json:"mtimeNs,string"`
+	Version   string  `json:"version"`
+	Width     int     `json:"width,omitempty"`
+	Height    int     `json:"height,omitempty"`
 	DurationS float64 `json:"durationSeconds,omitempty"`
-	SHA256    string `json:"sha256,omitempty"`
+	SHA256    string  `json:"sha256,omitempty"`
 }
 
 // PostSummary represents parsed metadata from a read-only post.json manifest.
@@ -71,28 +75,32 @@ type PostSummary struct {
 
 // Card represents a browsable grid entry (single file or paired still+motion).
 type Card struct {
-	ID           string       `json:"id"`
-	CardKind     string       `json:"cardKind"` // file, post, pair
-	Kind         string       `json:"kind"`     // image, gif, video
-	Title        string       `json:"title"`
-	RelPath      string       `json:"relPath"`
-	FolderPath   string       `json:"folderPath"`
-	SortTime     int64        `json:"sortTime,string"`
-	DisplayTime  string       `json:"displayTime"`
-	Size         int64        `json:"size"`
-	Version      string       `json:"version"`
-	Width        int          `json:"width,omitempty"`
-	Height       int          `json:"height,omitempty"`
-	PrimaryFile  FileRecord   `json:"primaryFile"`
-	MotionFile   *FileRecord  `json:"motionFile,omitempty"`
-	Post         *PostSummary `json:"post,omitempty"`
+	LibraryID string `json:"libraryId"`
+	Metadata
+	ID          string       `json:"id"`
+	CardKind    string       `json:"cardKind"` // file, post, pair
+	Kind        string       `json:"kind"`     // image, gif, video
+	Title       string       `json:"title"`
+	RelPath     string       `json:"relPath"`
+	FolderPath  string       `json:"folderPath"`
+	SortTime    int64        `json:"sortTime,string"`
+	DisplayTime string       `json:"displayTime"`
+	Size        int64        `json:"size"`
+	Version     string       `json:"version"`
+	Width       int          `json:"width,omitempty"`
+	Height      int          `json:"height,omitempty"`
+	PrimaryFile FileRecord   `json:"primaryFile"`
+	MotionFile  *FileRecord  `json:"motionFile,omitempty"`
+	Post        *PostSummary `json:"post,omitempty"`
 }
 
 // CardDetail holds full details for a single card or file, including receipts.
 type CardDetail struct {
-	Card     Card            `json:"card"`
-	Siblings []FileRecord    `json:"siblings,omitempty"`
-	Receipts []ExportReceipt `json:"receipts,omitempty"`
+	MatchedFile FileRecord         `json:"matchedFile"`
+	Assets      []RawManifestAsset `json:"assets,omitempty"`
+	Card        Card               `json:"card"`
+	Siblings    []FileRecord       `json:"siblings,omitempty"`
+	Receipts    []ExportReceipt    `json:"receipts,omitempty"`
 }
 
 // AuthorSummary summarizes a discovered author inside a library from post.json manifests.
@@ -105,16 +113,25 @@ type AuthorSummary struct {
 
 // QueryParams configures folder, author, type, keyword, time, sort, and cursor pagination queries.
 type QueryParams struct {
-	ScopeRel string `json:"scopeRel,omitempty"`
-	AuthorID string `json:"authorId,omitempty"`
-	Keyword  string `json:"keyword,omitempty"`
-	Kind     string `json:"kind,omitempty"`   // "", image, gif, video
-	FromTime string `json:"fromTime,omitempty"`
-	ToTime   string `json:"toTime,omitempty"`
-	SortBy   string `json:"sortBy,omitempty"` // time (default), name, size
-	Order    string `json:"order,omitempty"`  // desc (default), asc
-	Limit    int    `json:"limit,omitempty"`
-	Cursor   string `json:"cursor,omitempty"`
+	Filter       *Rule  `json:"filter,omitempty"`
+	CollectionID string `json:"collectionId,omitempty"`
+	probed       bool
+	asOf         int64
+	online       *bool
+	PostID       string `json:"postId,omitempty"`
+	AssetID      string `json:"assetId,omitempty"`
+	Platform     string `json:"platform,omitempty"`
+	Summary      bool   `json:"summary,omitempty"`
+	ScopeRel     string `json:"scopeRel,omitempty"`
+	AuthorID     string `json:"authorId,omitempty"`
+	Keyword      string `json:"keyword,omitempty"`
+	Kind         string `json:"kind,omitempty"` // "", image, gif, video
+	FromTime     string `json:"fromTime,omitempty"`
+	ToTime       string `json:"toTime,omitempty"`
+	SortBy       string `json:"sortBy,omitempty"` // time (default), name, size
+	Order        string `json:"order,omitempty"`  // desc (default), asc
+	Limit        int    `json:"limit,omitempty"`
+	Cursor       string `json:"cursor,omitempty"`
 }
 
 // AppPrefs stores lightweight UI preferences in state.sqlite (survives cache rebuilds).
@@ -128,19 +145,26 @@ type AppPrefs struct {
 
 // QueryResult returns a page of cards and index coverage metadata.
 type QueryResult struct {
-	Items         []Card `json:"items"`
-	NextCursor    string `json:"nextCursor,omitempty"`
-	Revision      int64  `json:"revision"`
-	TotalKnown    bool   `json:"totalKnown"`
-	TotalCount    int64  `json:"totalCount,omitempty"`
-	LastIndexedAt string `json:"lastIndexedAt,omitempty"`
-	ScopeRel      string `json:"scopeRel,omitempty"`
+	Failed           map[string]*Error `json:"failed,omitempty"`
+	librarySnapshots map[string]string
+	filterKey        string
+	MetadataRevision int64    `json:"metadataRevision"`
+	Snapshot         string   `json:"snapshot"`
+	Offline          []string `json:"offline,omitempty"`
+	Items            []Card   `json:"items"`
+	NextCursor       string   `json:"nextCursor,omitempty"`
+	Revision         int64    `json:"revision"`
+	TotalKnown       bool     `json:"totalKnown"`
+	TotalCount       int64    `json:"totalCount,omitempty"`
+	LastIndexedAt    string   `json:"lastIndexedAt,omitempty"`
+	ScopeRel         string   `json:"scopeRel,omitempty"`
 }
 
 // IndexOptions controls a scan/reconcile run.
 type IndexOptions struct {
-	ScopeRel string `json:"scopeRel,omitempty"`
-	Rebuild  bool   `json:"rebuild,omitempty"`
+	folderOnly bool
+	ScopeRel   string `json:"scopeRel,omitempty"`
+	Rebuild    bool   `json:"rebuild,omitempty"`
 }
 
 // IndexProgress reports bounded progress snapshots during indexing.

@@ -72,7 +72,16 @@ func (s *IndexStore) ScanLibrary(
 	if lib.State == "offline" {
 		return IndexReport{}, NewError(ErrCodeRootOffline, ExitPathOrRegistry, true, "reconnect_root", "库根目录不可访问，已保留旧索引", nil)
 	}
-	startAbs, scopeRel, err := ResolveWithinRoot(lib.RootPath, opts.ScopeRel)
+	writer, err := lease(ctx, LibraryCacheDir(s.dataDir, lib.ID), "writer", true)
+	if err != nil {
+		return IndexReport{}, err
+	}
+	defer writer.Close()
+	scopeRel, err := ValidateRelativePath(opts.ScopeRel)
+	if err != nil {
+		return IndexReport{}, err
+	}
+	startAbs, err := lib.CheckedPath(scopeRel)
 	if err != nil {
 		return IndexReport{}, err
 	}
@@ -81,15 +90,12 @@ func (s *IndexStore) ScanLibrary(
 		return IndexReport{}, NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "check_scope", "扫描范围目录不存在或不可访问", err)
 	}
 
-	if opts.Rebuild {
-		if scopeRel != "" {
-			return IndexReport{}, NewError(ErrCodeInvalidArgument, ExitInvalidArgument, false, "omit_scope", "--rebuild 仅支持整库执行", nil)
-		}
-		if err := s.ClearAll(ctx); err != nil {
-			return IndexReport{}, err
-		}
+	if strings.HasPrefix(CanonicalRootKey(startAbs)+"/", CanonicalRootKey(s.dataDir)+"/") {
+		return IndexReport{}, NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "check_scope", "不能扫描应用缓存", nil)
 	}
-
+	if opts.Rebuild {
+		return IndexReport{}, NewError(ErrCodeInvalidArgument, ExitInvalidArgument, false, "rebuild", "请使用独立重建入口", nil)
+	}
 	report := IndexReport{
 		LibraryID: lib.ID,
 		ScopeRel:  scopeRel,
@@ -121,7 +127,7 @@ func (s *IndexStore) ScanLibrary(
 
 		curRel := queue[0]
 		queue = queue[1:]
-		curAbs, _, err := ResolveWithinRoot(lib.RootPath, curRel)
+		curAbs, err := lib.CheckedPath(curRel)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			report.Partial = true
@@ -129,7 +135,7 @@ func (s *IndexStore) ScanLibrary(
 			continue
 		}
 
-		entries, err := os.ReadDir(curAbs)
+		dir, err := os.Open(curAbs)
 		if err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("读取目录失败 (%s): %v", curRel, err))
 			report.Partial = true
@@ -138,7 +144,7 @@ func (s *IndexStore) ScanLibrary(
 		}
 
 		subDirs := make([]string, 0)
-		dirFiles := make([]FileRecord, 0, len(entries))
+		dirFiles := make([]FileRecord, 0, scanBatchSize)
 		folderID := stableID("fld_", curRel)
 		parentRel := ""
 		if curRel != "" {
@@ -157,64 +163,130 @@ func (s *IndexStore) ScanLibrary(
 		}
 		dirClean := true
 
-		for _, entry := range entries {
-			name := entry.Name()
-			if ShouldIgnoreEntry(name) {
-				report.FilesSkipped++
-				progress.FilesSkipped++
-				continue
+		parsed, manifestWarnings := ParseManifestFile(curAbs, curRel)
+		var prior int
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM posts WHERE rel_dir=?)", curRel).Scan(&prior); err != nil {
+			dir.Close()
+			return report, err
+		}
+		plain := parsed == nil && prior == 0
+		seenPlain := map[string]bool{}
+		fail := func(e error) {
+			dirClean = false
+			report.Partial = true
+			progress.Errors++
+			report.Errors = append(report.Errors, e.Error())
+		}
+		for {
+			if ctx.Err() != nil {
+				dir.Close()
+				return report, ctx.Err()
 			}
-			if name == ManifestFilename {
-				continue
+			entries, readErr := dir.ReadDir(scanBatchSize)
+			for _, entry := range entries {
+				name := entry.Name()
+				if ShouldIgnoreEntry(name) {
+					report.FilesSkipped++
+					progress.FilesSkipped++
+					continue
+				}
+				if name == ManifestFilename {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil {
+					dirClean = false
+					report.Partial = true
+					report.Errors = append(report.Errors, fmt.Sprintf("读取条目失败 (%s/%s): %v", curRel, name, err))
+					progress.Errors++
+					continue
+				}
+				if isReparsePoint(info) {
+					report.FilesSkipped++
+					progress.FilesSkipped++
+					continue
+				}
+				entryRel := name
+				if curRel != "" {
+					entryRel = curRel + "/" + name
+				}
+				if info.IsDir() {
+					if CanonicalRootKey(filepath.Join(curAbs, name)) == CanonicalRootKey(s.dataDir) {
+						continue
+					}
+					subDirs = append(subDirs, entryRel)
+					continue
+				}
+				if !info.Mode().IsRegular() {
+					continue
+				}
+				kind, ok := detectMediaKind(name)
+				if !ok {
+					report.FilesSkipped++
+					progress.FilesSkipped++
+					continue
+				}
+				mtimeNS := info.ModTime().UnixNano()
+				size := info.Size()
+				identity, _ := mediaFileIdentity(filepath.Join(curAbs, name), info)
+				dirFiles = append(dirFiles, FileRecord{
+					identity: identity,
+					ID:       stableID("fil_", entryRel),
+					FolderID: folderID,
+					RelPath:  entryRel,
+					Name:     name,
+					Kind:     kind,
+					Size:     size,
+					MtimeNS:  mtimeNS,
+					Version:  fileVersion(size, mtimeNS),
+				})
 			}
-			info, err := entry.Info()
-			if err != nil {
-				dirClean = false
-				report.Errors = append(report.Errors, fmt.Sprintf("读取条目失败 (%s/%s): %v", curRel, name, err))
-				progress.Errors++
-				continue
+
+			if plain && len(dirFiles) > 0 {
+				for _, f := range dirFiles {
+					seenPlain[f.RelPath] = true
+				}
+				add, upd, _, rev, e := s.commitFolder(ctx, folderID, parentID, curRel, folderName, dirFiles, nil, false, true)
+				if e != nil {
+					fail(e)
+					break
+				}
+				report.FilesAdded += add
+				report.FilesUpdated += upd
+				report.Revision = rev
+				progress.FilesAdded += add
+				progress.FilesUpdated += upd
+				dirFiles = dirFiles[:0]
+				emit(false, curRel)
 			}
-			if isReparsePoint(info) {
-				report.FilesSkipped++
-				progress.FilesSkipped++
-				continue
+			if readErr != nil {
+				if readErr != io.EOF {
+					fail(readErr)
+				}
+				break
 			}
-			entryRel := name
-			if curRel != "" {
-				entryRel = curRel + "/" + name
-			}
-			if info.IsDir() {
-				subDirs = append(subDirs, entryRel)
-				continue
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			kind, ok := detectMediaKind(name)
-			if !ok {
-				report.FilesSkipped++
-				progress.FilesSkipped++
-				continue
-			}
-			mtimeNS := info.ModTime().UnixNano()
-			size := info.Size()
-			dirFiles = append(dirFiles, FileRecord{
-				ID:       stableID("fil_", entryRel),
-				FolderID: folderID,
-				RelPath:  entryRel,
-				Name:     name,
-				Kind:     kind,
-				Size:     size,
-				MtimeNS:  mtimeNS,
-				Version:  fileVersion(size, mtimeNS),
-			})
+		}
+		dir.Close()
+		sort.Strings(subDirs)
+		if !opts.folderOnly {
+			queue = append(queue, subDirs...)
 		}
 
-		sort.Strings(subDirs)
-		queue = append(queue, subDirs...)
-
-		parsed, manifestWarnings := ParseManifestFile(curAbs, curRel)
 		if parsed != nil {
+			files := make(map[string]FileRecord, len(dirFiles))
+			for _, file := range dirFiles {
+				files[strings.ToLower(file.Name)] = file
+			}
+			for _, a := range parsed.Assets {
+				f, ok := files[strings.ToLower(a.File)]
+				if !ok || f.Kind != a.Kind || (a.Bytes != 0 && a.Bytes != f.Size) {
+					w := "附件缺失、类型或大小不符: " + a.File
+					parsed.Post.Warnings = append(parsed.Post.Warnings, w)
+					manifestWarnings = append(manifestWarnings, w)
+					parsed.Post.State = "partial"
+					delete(parsed.Pairs, a.PairID)
+				}
+			}
 			report.ManifestsParsed++
 			progress.ManifestsParsed++
 		}
@@ -222,7 +294,32 @@ func (s *IndexStore) ScanLibrary(
 			report.Errors = append(report.Errors, fmt.Sprintf("[%s] %s", curRel, w))
 		}
 
-		added, updated, removed, rev, err := s.commitFolder(ctx, folderID, parentID, curRel, folderName, dirFiles, parsed, dirClean)
+		if _, e := lib.CheckedPath(curRel); e != nil {
+			fail(e)
+			continue
+		}
+		if !dirClean {
+			continue
+		}
+		// Incomplete directory reads must never prune files or rewrite associations.
+		var added, updated, removed int
+		var rev int64
+		if plain {
+			removed, rev, err = s.finishPlain(ctx, lib, folderID, parentID, curRel, folderName, seenPlain)
+		} else {
+			added, updated, removed, rev, err = s.commitFolder(ctx, folderID, parentID, curRel, folderName, dirFiles, parsed, true, false)
+		}
+		if err == nil {
+			n, v, e := s.pruneMissingFolders(ctx, lib, folderID, subDirs)
+			if e != nil {
+				fail(e)
+			} else {
+				removed += n
+				if v > rev {
+					rev = v
+				}
+			}
+		}
 		if err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("提交目录失败 (%s): %v", curRel, err))
 			report.Partial = true
@@ -243,6 +340,20 @@ func (s *IndexStore) ScanLibrary(
 		emit(false, curRel)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	if !report.Partial && scopeRel == "" && !opts.folderOnly {
+		if _, err = s.db.ExecContext(ctx, "UPDATE meta SET value=? WHERE key='last_indexed_at'", nowISO()); err != nil {
+			return report, err
+		}
+	}
+	// A staging rebuild has no maintenance guard and is only published later.
+	if s.guard != nil {
+		if err = s.syncMedia(ctx); err != nil {
+			return report, err
+		}
+	}
 	report.FinishedAt = nowISO()
 	progress.Done = true
 	emit(true, "")
@@ -255,6 +366,7 @@ func (s *IndexStore) commitFolder(
 	files []FileRecord,
 	parsed *ParsedManifest,
 	dirClean bool,
+	batch bool,
 ) (added, updated, removed int, revision int64, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -264,7 +376,7 @@ func (s *IndexStore) commitFolder(
 
 	now := nowISO()
 	status := "ok"
-	if !dirClean {
+	if batch {
 		status = "partial"
 	}
 	if _, err = tx.ExecContext(ctx, `
@@ -280,7 +392,15 @@ func (s *IndexStore) commitFolder(
 	}
 
 	existing := make(map[string]string)
-	rows, err := tx.QueryContext(ctx, `SELECT rel_path, version FROM files WHERE folder_id = ?`, folderID)
+	sqlText := "SELECT rel_path, version FROM files WHERE folder_id = ?"
+	args := []any{folderID}
+	if batch {
+		sqlText += " AND rel_path IN (" + strings.Repeat("?,", len(files)-1) + "?)"
+		for _, f := range files {
+			args = append(args, f.RelPath)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -292,28 +412,33 @@ func (s *IndexStore) commitFolder(
 		}
 		existing[rp] = ver
 	}
+	if err = rows.Err(); err != nil {
+		return 0, 0, 0, 0, err
+	}
 	_ = rows.Close()
 
-	// Map manifest sha256 hints by filename.
-	shaByFile := make(map[string]string)
+	members := map[string]RawManifestAsset{}
 	if parsed != nil {
 		for _, a := range parsed.Assets {
-			if a.SHA256 != "" {
-				shaByFile[strings.ToLower(a.File)] = a.SHA256
-			}
+			members[strings.ToLower(a.File)] = a
 		}
 	}
-
+	fingerprintChanged := false
+	changedFiles := map[string]bool{}
 	seen := make(map[string]struct{}, len(files))
 	fileByLowerName := make(map[string]FileRecord, len(files))
 	for i := range files {
 		f := &files[i]
 		seen[f.RelPath] = struct{}{}
-		if sha, ok := shaByFile[strings.ToLower(f.Name)]; ok {
-			f.SHA256 = sha
-		}
 		fileByLowerName[strings.ToLower(f.Name)] = *f
 
+		probe, probeErr := tx.ExecContext(ctx, `INSERT INTO probes(rel,version,identity) VALUES(?,?,?) ON CONFLICT(rel) DO UPDATE SET version=excluded.version,identity=excluded.identity,width=NULL,height=NULL,duration=NULL WHERE version!=excluded.version OR (identity!=excluded.identity AND excluded.identity!='')`, f.RelPath, f.Version, f.identity)
+		if probeErr != nil {
+			return 0, 0, 0, 0, probeErr
+		}
+		if n, _ := probe.RowsAffected(); n > 0 {
+			fingerprintChanged = true
+		}
 		prevVer, ok := existing[f.RelPath]
 		if !ok {
 			added++
@@ -323,6 +448,7 @@ func (s *IndexStore) commitFolder(
 			continue
 		}
 
+		changedFiles[f.RelPath] = true
 		if _, err = tx.ExecContext(ctx, `
 			INSERT INTO files(id, folder_id, rel_path, name, kind, size, mtime_ns, version, sha256)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -333,7 +459,7 @@ func (s *IndexStore) commitFolder(
 				size = excluded.size,
 				mtime_ns = excluded.mtime_ns,
 				version = excluded.version,
-				sha256 = CASE WHEN excluded.sha256 != '' THEN excluded.sha256 ELSE files.sha256 END
+				sha256 = excluded.sha256
 		`, f.ID, f.FolderID, f.RelPath, f.Name, f.Kind, f.Size, f.MtimeNS, f.Version, f.SHA256); err != nil {
 			return 0, 0, 0, 0, err
 		}
@@ -350,7 +476,48 @@ func (s *IndexStore) commitFolder(
 		}
 	}
 
-	postDeleted := false
+	fingerprint := ""
+	if parsed != nil {
+		payload, e := json.Marshal(parsed)
+		if e != nil {
+			return 0, 0, 0, 0, e
+		}
+		sum := sha256.Sum256(payload)
+		fingerprint = hex.EncodeToString(sum[:])
+	}
+	if !fingerprintChanged && added+updated+removed == 0 {
+		var old string
+		if err = tx.QueryRowContext(ctx, "SELECT COALESCE((SELECT fingerprint FROM manifest_keys WHERE rel_dir=?),'')", relPath).Scan(&old); err != nil {
+			return 0, 0, 0, 0, err
+		}
+		if old == fingerprint && (parsed != nil || batch) {
+			revision = s.getRevisionTx(ctx, tx)
+			err = tx.Commit()
+			return
+		}
+	}
+	if !batch {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM post_assets WHERE rel_dir=?", relPath); err != nil {
+			return
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM manifest_keys WHERE rel_dir=?", relPath); err != nil {
+			return
+		}
+		if parsed != nil {
+			if _, err = tx.ExecContext(ctx, "INSERT INTO manifest_keys VALUES(?,?)", relPath, fingerprint); err != nil {
+				return
+			}
+			for _, a := range parsed.Assets {
+				if actual, ok := fileByLowerName[strings.ToLower(a.File)]; ok {
+					a.File = actual.Name
+				}
+				if _, err = tx.ExecContext(ctx, "INSERT INTO post_assets VALUES(?,?,?,?,?,?,?,?,?,?)", relPath, a.File, a.AssetID, a.Version, a.Order, a.Kind, a.Bytes, a.SHA256, a.PairID, a.Role); err != nil {
+					return
+				}
+			}
+		}
+	}
+
 	if parsed != nil {
 		warnJSON, _ := json.Marshal(parsed.Post.Warnings)
 		if _, err = tx.ExecContext(ctx, `
@@ -376,30 +543,18 @@ func (s *IndexStore) commitFolder(
 			parsed.Post.State, string(warnJSON)); err != nil {
 			return 0, 0, 0, 0, err
 		}
-	} else {
-		if res, derr := tx.ExecContext(ctx, `DELETE FROM posts WHERE rel_dir = ?`, relPath); derr == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				postDeleted = true
-			}
+	} else if !batch {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM posts WHERE rel_dir=?", relPath); err != nil {
+			return
 		}
 	}
-
-	changed := added > 0 || updated > 0 || removed > 0 || postDeleted
-	var existingCardCount int
-	_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM cards WHERE folder_path = ?`, relPath).Scan(&existingCardCount)
-	if !changed && parsed == nil && existingCardCount == len(files) {
-		revision = s.getRevisionTx(ctx, tx)
-		if err = tx.Commit(); err != nil {
+	if !batch {
+		// Rebuild cards for this folder only (never affects sibling folders).
+		if _, err = tx.ExecContext(ctx, `DELETE FROM cards WHERE folder_path = ?`, relPath); err != nil {
 			return 0, 0, 0, 0, err
 		}
-		return 0, 0, 0, revision, nil
-	}
 
-	// Rebuild cards for this folder only (never affects sibling folders).
-	if _, err = tx.ExecContext(ctx, `DELETE FROM cards WHERE folder_path = ?`, relPath); err != nil {
-		return 0, 0, 0, 0, err
 	}
-
 	consumed := make(map[string]struct{})
 	postPublished := ""
 	postSearch := ""
@@ -410,13 +565,13 @@ func (s *IndexStore) commitFolder(
 		postTitle = parsed.Post.Title
 		postRelDir = relPath
 		postSearch = strings.ToLower(strings.Join([]string{
-			parsed.Post.AuthorName, parsed.Post.AuthorID, parsed.Post.Title, parsed.Post.Text, parsed.Post.Platform, parsed.Post.PostID,
+			parsed.Post.AuthorName, parsed.Post.AuthorID, parsed.Post.Title, parsed.Post.Platform, parsed.Post.PostID,
 		}, " "))
 		// Paired still + motion cards first.
 		for _, pair := range parsed.Pairs {
 			still, okS := fileByLowerName[strings.ToLower(pair.StillFile)]
 			motion, okM := fileByLowerName[strings.ToLower(pair.MotionFile)]
-			if !okS || !okM {
+			if !okS || !okM || still.Kind != KindImage || motion.Kind != KindVideo {
 				continue
 			}
 			consumed[strings.ToLower(still.Name)] = struct{}{}
@@ -444,8 +599,22 @@ func (s *IndexStore) commitFolder(
 		if _, skip := consumed[strings.ToLower(f.Name)]; skip {
 			continue
 		}
+		if batch {
+			if !changedFiles[f.RelPath] {
+				continue
+			}
+			if _, err = tx.ExecContext(ctx, "DELETE FROM cards WHERE id=?", stableID("crd_", f.RelPath)); err != nil {
+				return
+			}
+		}
+		postPublished, postTitle, postSearch, postRelDir := postPublished, postTitle, postSearch, postRelDir
+		a, member := members[strings.ToLower(f.Name)]
+		member = member && a.Kind == f.Kind && (a.Bytes == 0 || a.Bytes == f.Size)
+		if !member {
+			postPublished, postTitle, postSearch, postRelDir = "", "", "", ""
+		}
 		cardKind := CardKindFile
-		if parsed != nil {
+		if member {
 			cardKind = CardKindPost
 		}
 		sortTime, dispTime := parseSortTime(postPublished, f.MtimeNS)

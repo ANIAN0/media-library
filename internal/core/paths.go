@@ -47,11 +47,6 @@ func LibraryCacheDir(dataDir, libraryID string) string {
 	return filepath.Join(dataDir, "cache", libraryID)
 }
 
-// IndexDBPath returns the path to the library's index.sqlite.
-func IndexDBPath(dataDir, libraryID string) string {
-	return filepath.Join(LibraryCacheDir(dataDir, libraryID), "index.sqlite")
-}
-
 // ThumbsDir returns the thumbnail cache root for a library.
 func ThumbsDir(dataDir, libraryID string) string {
 	return filepath.Join(LibraryCacheDir(dataDir, libraryID), "thumbs")
@@ -74,6 +69,9 @@ func NormalizeRoot(raw string) (string, error) {
 	abs = filepath.Clean(abs)
 	if strings.HasPrefix(abs, `\\`) {
 		return "", NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "use_local_folder", "首期仅支持本地目录，不支持 UNC 网络路径", nil)
+	}
+	if err := checkLocalPath(abs); err != nil {
+		return "", err
 	}
 	info, err := os.Lstat(abs)
 	if err != nil {
@@ -139,7 +137,7 @@ func ValidateRelativePath(rel string) (string, error) {
 		if p == "" || p == "." {
 			continue
 		}
-		if p == ".." {
+		if p == ".." || !filepath.IsLocal(p) || strings.TrimRight(p, " .") != p {
 			return "", NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "check_path", "相对路径不允许越界跳转 (..)", nil)
 		}
 		cleanParts = append(cleanParts, p)
@@ -201,4 +199,49 @@ func isReparsePoint(info os.FileInfo) bool {
 		return true
 	}
 	return isPlatformReparsePoint(info)
+}
+func checkLocalPath(p string) error {
+	if !filepath.IsAbs(p) || !localVolume(p) {
+		return NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "use_local_folder", "仅允许本机路径", nil)
+	}
+	for {
+		info, err := os.Lstat(p)
+		if err != nil || isReparsePoint(info) {
+			return NewError(ErrCodePathInvalid, ExitPathOrRegistry, false, "check_path", "路径失效或包含重解析点", err)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return nil
+		}
+		p = parent
+	}
+}
+func (lib Library) CheckedPath(rel string) (string, error) {
+	p, _, err := ResolveWithinRoot(lib.RootPath, rel)
+	if err != nil {
+		return "", err
+	}
+	if err = checkLocalPath(p); err != nil {
+		return "", err
+	}
+	if id, e := rootIdentity(lib.RootPath); e != nil || lib.identity == "" || id != lib.identity {
+		return "", NewError(ErrCodeRootOffline, ExitPathOrRegistry, false, "check_root", "库根目录身份变化，请核对后重新登记", e)
+	}
+	return p, nil
+}
+func (lib Library) CheckedFile(f FileRecord) (string, error) {
+	p, err := lib.CheckedPath(f.RelPath)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() || fileVersion(info.Size(), info.ModTime().UnixNano()) != f.Version {
+		return "", NewError(ErrCodePathInvalid, ExitPathOrRegistry, true, "run_index", "文件已变化，请刷新索引", err)
+	}
+	if f.identity != "" {
+		if identity, e := mediaFileIdentity(p, info); e != nil || identity != f.identity {
+			return "", NewError(ErrCodePathInvalid, ExitPathOrRegistry, true, "run_index", "原件已被替换，请刷新索引", e)
+		}
+	}
+	return p, nil
 }

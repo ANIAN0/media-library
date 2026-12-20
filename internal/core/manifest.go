@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -120,7 +121,17 @@ func parseManifestBytes(data []byte, relDir string) (*ParsedManifest, []string) 
 			warnings = append(warnings, fmt.Sprintf("未知附件类型 %q (%s)", a.Kind, a.File))
 			continue
 		}
+		if a.AssetID == "" || a.Version < 1 || a.Order < 0 || a.Bytes < 0 {
+			warnings = append(warnings, "附件标识或版本无效: "+a.File)
+			continue
+		}
 		a.Kind = kind
+		a.Role = strings.ToLower(strings.TrimSpace(a.Role))
+		if (a.Role == "still" && kind != KindImage) || (a.Role == "motion" && kind != KindVideo) {
+			warnings = append(warnings, "配对类型不符: "+a.File)
+			a.PairID = ""
+			a.Role = ""
+		}
 
 		if (a.PairID == "") != (a.Role == "") {
 			warnings = append(warnings, fmt.Sprintf("配对字段不完整，已按普通附件展示: %s", a.File))
@@ -138,7 +149,9 @@ func parseManifestBytes(data []byte, relDir string) (*ParsedManifest, []string) 
 				a.PairID = ""
 				a.Role = ""
 			}
-			a.Role = role
+			if a.PairID != "" {
+				a.Role = role
+			}
 		}
 		validAssets = append(validAssets, a)
 	}
@@ -157,20 +170,26 @@ func parseManifestBytes(data []byte, relDir string) (*ParsedManifest, []string) 
 		}
 	}
 
+	for pid := range pairMotion {
+		if len(pairStill[pid]) == 0 {
+			warnings = append(warnings, fmt.Sprintf("配对 %s 缺少静图", pid))
+		}
+	}
+	sort.Strings(warnings)
 	state := strings.ToLower(strings.TrimSpace(raw.State))
 	if state != "complete" && state != "partial" {
 		state = "partial"
 	}
 
 	post := PostSummary{
-		Platform:    strings.TrimSpace(raw.Platform),
-		PostID:      strings.TrimSpace(raw.PostID),
-		RelDir:      relDir,
-		Revision:    raw.Revision,
-		AuthorID:    strings.TrimSpace(raw.Author.ID),
-		AuthorName:  strings.TrimSpace(raw.Author.Name),
-		State:       state,
-		Warnings:    warnings,
+		Platform:   strings.TrimSpace(raw.Platform),
+		PostID:     strings.TrimSpace(raw.PostID),
+		RelDir:     relDir,
+		Revision:   raw.Revision,
+		AuthorID:   strings.TrimSpace(raw.Author.ID),
+		AuthorName: strings.TrimSpace(raw.Author.Name),
+		State:      state,
+		Warnings:   warnings,
 	}
 	if raw.Title != nil {
 		post.Title = *raw.Title

@@ -3,7 +3,7 @@ package core
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
+
 	"encoding/hex"
 	"strings"
 )
@@ -18,17 +18,29 @@ func (s *StateStore) RecordReceipt(ctx context.Context, r ExportReceipt) (Export
 		r.State = "planned"
 	}
 
-	var existingID, existingSource string
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, source_key FROM export_receipts WHERE target = ? AND request_id = ?
-	`, r.Target, r.RequestID).Scan(&existingID, &existingSource)
-	if err == nil && existingSource != r.SourceKey {
-		return ExportReceipt{}, NewError(ErrCodeRequestConflict, ExitInvalidArgument, false, "new_request_id", "相同 requestId 已绑定其他素材", nil)
+	switch r.State {
+	case "planned", "pending", "confirmed", "unknown", "failed":
+	default:
+		return ExportReceipt{}, NewError(ErrCodeInvalidArgument, ExitInvalidArgument, false, "check_params", "回执状态无效", nil)
 	}
-	if err != nil && err != sql.ErrNoRows {
-		return ExportReceipt{}, NewError(ErrCodeInternal, ExitInternal, false, "retry", "核对导出回执失败", err)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return ExportReceipt{}, err
 	}
-
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO receipt_requests VALUES(?,?,?)", r.Target, r.RequestID, r.SourceKey); err != nil {
+		return ExportReceipt{}, err
+	}
+	var conflict bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM receipt_requests WHERE target=? AND request_id=? AND source_key<>?)
+ OR EXISTS(SELECT 1 FROM export_receipts WHERE target=? AND request_id=? AND source_key<>?)
+ OR EXISTS(SELECT 1 FROM export_receipts WHERE target=? AND source_key=? AND (library_id<>? OR (content_hash<>'' AND ?<>'' AND content_hash<>?) OR (remote_id<>'' AND ?<>'' AND remote_id<>?)))`,
+		r.Target, r.RequestID, r.SourceKey, r.Target, r.RequestID, r.SourceKey, r.Target, r.SourceKey, r.LibraryID, r.ContentHash, r.ContentHash, r.RemoteID, r.RemoteID).Scan(&conflict); err != nil {
+		return ExportReceipt{}, err
+	}
+	if conflict {
+		return ExportReceipt{}, NewError(ErrCodeRequestConflict, ExitInvalidArgument, false, "check_receipt", "请求或素材已绑定其他内容", nil)
+	}
 	sum := sha256.Sum256([]byte(r.Target + "\x00" + r.SourceKey))
 	r.ID = "rcpt_" + hex.EncodeToString(sum[:8])
 	now := nowISO()
@@ -37,7 +49,7 @@ func (s *StateStore) RecordReceipt(ctx context.Context, r ExportReceipt) (Export
 		r.CreatedAt = now
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO export_receipts(
 			id, target, library_id, source_key, rel_path, content_hash,
 			request_id, remote_id, remote_url, state, error, created_at, updated_at
@@ -48,13 +60,19 @@ func (s *StateStore) RecordReceipt(ctx context.Context, r ExportReceipt) (Export
 			remote_url   = CASE WHEN excluded.remote_url != '' THEN excluded.remote_url ELSE export_receipts.remote_url END,
 			state        = excluded.state,
 			error        = excluded.error,
-			updated_at   = excluded.updated_at
+			updated_at   = excluded.updated_at,
+ request_id=excluded.request_id,rel_path=excluded.rel_path
+ WHERE export_receipts.state!='confirmed' AND (export_receipts.state!='unknown' OR excluded.state='confirmed')
 	`, r.ID, r.Target, r.LibraryID, r.SourceKey, r.RelPath, r.ContentHash,
 		r.RequestID, r.RemoteID, r.RemoteURL, r.State, r.Error, r.CreatedAt, r.UpdatedAt)
 	if err != nil {
 		return ExportReceipt{}, NewError(ErrCodeInternal, ExitInternal, false, "retry", "写入导出回执失败", err)
 	}
-	return r, nil
+	err = tx.QueryRowContext(ctx, "SELECT id,target,library_id,source_key,rel_path,content_hash,request_id,remote_id,remote_url,state,error,created_at,updated_at FROM export_receipts WHERE target=? AND source_key=?", r.Target, r.SourceKey).Scan(&r.ID, &r.Target, &r.LibraryID, &r.SourceKey, &r.RelPath, &r.ContentHash, &r.RequestID, &r.RemoteID, &r.RemoteURL, &r.State, &r.Error, &r.CreatedAt, &r.UpdatedAt)
+	if err != nil {
+		return ExportReceipt{}, err
+	}
+	return r, tx.Commit()
 }
 
 // ListReceipts returns receipts filtered optionally by libraryID, relPath, or target.
