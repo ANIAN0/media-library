@@ -43,6 +43,7 @@ type thumbJob struct {
 }
 
 type desktopApp struct {
+	removal        *removalJob
 	org            organizer
 	initCollection string
 	picker         *pickerState
@@ -73,7 +74,7 @@ type desktopApp struct {
 	advance        bool
 	detailSeq      uint64
 	searchTimer    *time.Timer
-	folders        []core.Folder
+	tree           folderTree
 	authors        []core.AuthorSummary
 	totalFileCount int64
 	scopeRel       string
@@ -324,6 +325,7 @@ func (a *desktopApp) enqueueThumb(card core.Card) {
 
 func (a *desktopApp) stopWatcher() {
 	a.bumpGen()
+	a.removal = nil
 	if a.searchTimer != nil {
 		a.searchTimer.Stop()
 	}
@@ -395,7 +397,7 @@ func (a *desktopApp) syncAutoSidebar() {
 		return
 	}
 	// Show sidebar automatically only when there is meaningful navigation structure.
-	a.sidebarOpen = len(a.libraries) > 1 || len(a.authors) > 0 || len(a.folders) > 0 || a.scopeRel != ""
+	a.sidebarOpen = len(a.libraries) > 1 || len(a.authors) > 0 || len(a.tree.children) > 0 || a.scopeRel != ""
 }
 
 func (a *desktopApp) bootstrap() {
@@ -490,7 +492,7 @@ func (a *desktopApp) openLibrary(lib core.Library, selectRel, initialScope strin
 	a.lastSelID = -1
 	a.cards = nil
 	a.nextCursor = ""
-	a.folders = nil
+	a.tree = folderTree{}
 	a.authors = nil
 	a.totalFileCount = 0
 	a.libraryNotice = strings.Join(lib.Warnings, "  ")
@@ -569,7 +571,7 @@ func (a *desktopApp) queueScan(rel string) {
 	a.nextScan()
 }
 func (a *desktopApp) nextScan() {
-	if a.scanning {
+	if a.scanning || a.removal != nil {
 		return
 	}
 	for rel := range a.dirty {
@@ -725,7 +727,10 @@ func (a *desktopApp) openActiveFolder() {
 	}
 	abs, err := a.activeLib.CheckedPath(a.scopeRel)
 	if err == nil {
-		_ = core.OpenWithSystem(abs)
+		err = core.OpenWithSystem(abs)
+	}
+	if err != nil {
+		a.errMsg = err.Error()
 	}
 }
 
@@ -749,7 +754,7 @@ func (a *desktopApp) forgetLibrary(id string) {
 		}
 		a.activeLib = nil
 		a.cards = nil
-		a.folders = nil
+		a.tree = folderTree{}
 		a.authors = nil
 		a.totalFileCount = 0
 		a.scopeRel = ""
@@ -896,6 +901,7 @@ func (a *desktopApp) runQueryAsync(reset bool, selectRel string) {
 	}
 	a.queryGen++
 	qGen, gen, idx, lib := a.queryGen, a.currentGen(), a.activeIdx, *a.activeLib
+	treeRevision, treeLoaded := a.tree.revision, a.tree.children != nil
 	params := a.organizeQuery()
 	params.Cursor = cursor
 	if reset {
@@ -1015,7 +1021,11 @@ func (a *desktopApp) runQueryAsync(reset bool, selectRel string) {
 		if !reset || err != nil {
 			return
 		}
-		folders, folderErr := idx.ListFolders(ctx, params.ScopeRel)
+		var folders map[string][]string
+		var folderErr error
+		if err == nil && (!treeLoaded || treeRevision != res.Revision) {
+			folders, folderErr = idx.FolderTree(ctx)
+		}
 		authors, authorErr := idx.ListAuthors(ctx, 40)
 		st, statusErr := idx.Status(ctx, lib)
 		if ctx.Err() != nil {
@@ -1025,8 +1035,9 @@ func (a *desktopApp) runQueryAsync(reset bool, selectRel string) {
 			if gen != a.currentGen() || a.queryGen != qGen {
 				return
 			}
-			if folderErr == nil {
-				a.folders = folders
+			if folders != nil && folderErr == nil {
+				a.tree.revision = res.Revision
+				a.tree.update(folders, a.scopeRel)
 			}
 			if authorErr == nil {
 				a.authors = authors
@@ -1190,14 +1201,28 @@ func (a *desktopApp) loadActiveDetailMedia() {
 
 func (a *desktopApp) view(c *ui.Context) {
 	p := applyAppTheme(c)
+	if a.removal != nil {
+		a.viewRemoval(c, p)
+		return
+	}
 	if a.activeLib != nil && a.picker == nil && !a.org.busy && !c.FocusTakesText() {
+		if (a.org.editing() || a.detailCard != nil) && c.Shortcut(0, ui.KeyDelete) {
+			if a.org.editing() {
+				a.deleteSelected()
+			} else {
+				a.deletePreview()
+			}
+		}
 		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyT) {
 			a.openOrganizer(1)
 		}
 		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyF) {
 			a.openOrganizer(0)
 		}
-		if a.org.editing() && c.Shortcut(ui.Cmd, ui.KeyA) {
+		if !a.lightbox && (!a.org.open || a.org.editing()) && !a.loading && a.org.gridSnapshot != "" && c.Shortcut(ui.Cmd, ui.KeyA) {
+			if !a.org.editing() {
+				a.openOrganizer(1)
+			}
 			a.org.resetSelection()
 			a.org.all = true
 		}
@@ -1305,7 +1330,7 @@ func (a *desktopApp) buildLibraryMenu(m *ui.Menu, lib core.Library) {
 	if m.Item("添加其他目录…").Chosen() {
 		a.pickAndAddLibrary()
 	}
-	if m.Item("移除此登记").Disabled(a.scanning).Chosen() {
+	if m.Item("移除媒体库（保留文件）").Disabled(a.scanning).Chosen() {
 		a.forgetLibrary(lib.ID)
 	}
 }
@@ -1361,6 +1386,9 @@ func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
 		ui.Spacer(c)
 
 		if a.activeLib != nil {
+			if a.picker == nil && !a.org.open && a.totalFileCount > 0 && iconBtn(c, p, "multi-select", line.Check(), 15, p.textMuted, "多选与批量删除 (Ctrl+Shift+T)").Clicked() {
+				a.openOrganizer(1)
+			}
 			if secondaryBtn(c, p, "organize", nil, "标签与筛选", "智能集合与素材整理").Clicked() {
 				if a.org.open {
 					a.org.open = false
@@ -1418,12 +1446,17 @@ func (a *desktopApp) viewToolbar(c *ui.Context, p appPalette) {
 
 func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 	ui.Column(c).Width(216).FillHeight().Background(p.surface).BorderWidth(0, 1, 0, 0).BorderColor(p.border).Children(func() {
-		ui.Scroll(c).Grow(1).Children(func() {
+		_, h := c.Size()
+		top := float32(48 + 35*len(a.libraries))
+		if len(a.authors) > 0 {
+			top += float32(40 + 35*min(10, len(a.authors)))
+		}
+		ui.Scroll(c).Height(min(top, h*0.38)).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Padding(12, 8).Gap(16).Children(func() {
 				// Libraries section
 				ui.Column(c).FillWidth().Gap(3).Children(func() {
-					sectionLabel(c, p, "目录", func() {
-						if a.picker == nil && miniIconBtn(c, p, "add-lib", line.FolderPlus(), 13, p.textMuted, "挂载其他目录") {
+					sectionLabel(c, p, "媒体库", func() {
+						if a.picker == nil && miniIconBtn(c, p, "add-lib", line.FolderPlus(), 13, p.textMuted, "添加媒体库") {
 							a.pickAndAddLibrary()
 						}
 					})
@@ -1439,7 +1472,7 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 							count = strconv.FormatInt(a.totalFileCount, 10)
 						}
 						row := navRow(c, p, "lib-"+lib.ID, line.HardDrive(), lib.Name, count, active, offline)
-						row.PopoverMenu(func(m *ui.Menu) {
+						row.Tooltip(lib.RootPath).PopoverMenu(func(m *ui.Menu) {
 							if m.Item("打开所在目录").Chosen() {
 								_ = core.OpenWithSystem(libCopy.RootPath)
 							}
@@ -1453,12 +1486,16 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 								return
 							}
 							m.Separator()
-							if m.Item("移除此登记").Disabled(a.scanning).Chosen() {
+							if m.Item("移除媒体库（保留文件）").Disabled(a.scanning).Chosen() {
 								pendingForget = libCopy.ID
 							}
 						})
 						if row.Clicked() {
-							a.openLibrary(libCopy, "", "", false)
+							if active {
+								a.selectFolder("")
+							} else {
+								a.openLibrary(libCopy, "", "", false)
+							}
 						}
 					}
 					if pendingForget != "" {
@@ -1500,41 +1537,9 @@ func (a *desktopApp) viewSidebar(c *ui.Context, p appPalette) {
 					})
 				}
 
-				// Subfolders section (only when present)
-				if len(a.folders) > 0 || a.scopeRel != "" {
-					ui.Column(c).FillWidth().Gap(3).Children(func() {
-						sectionLabel(c, p, "子目录", func() {
-							if a.scopeRel != "" {
-								if miniIconBtn(c, p, "dir-up", line.ArrowUp(), 12, p.textMuted, "上级目录") {
-									parent := path.Dir(a.scopeRel)
-									if parent == "." || parent == "/" {
-										parent = ""
-									}
-									a.scopeRel = parent
-									a.savePrefs()
-									a.runQueryAsync(true, "")
-								}
-							}
-						})
-						if a.scopeRel != "" {
-							if navRow(c, p, "dir-all", line.LayoutGrid(), "全部文件", "", false, false).Clicked() {
-								a.scopeRel = ""
-								a.savePrefs()
-								a.runQueryAsync(true, "")
-							}
-						}
-						for _, f := range a.folders {
-							fCopy := f
-							if navRow(c, p, "fld-"+f.ID, line.Folder(), f.Name, "", false, false).Clicked() {
-								a.scopeRel = fCopy.RelPath
-								a.savePrefs()
-								a.runQueryAsync(true, "")
-							}
-						}
-					})
-				}
 			})
 		})
+		a.viewFolders(c, p)
 	})
 }
 
@@ -1574,10 +1579,8 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 					}
 				}
 				if a.scopeRel != "" {
-					if filterChip(c, p, "chip-scope", line.Folder(), a.scopeRel) {
-						a.scopeRel = ""
-						a.savePrefs()
-						a.runQueryAsync(true, "")
+					if filterChip(c, p, "chip-scope", line.Folder(), shortName(path.Base(a.scopeRel))) {
+						a.selectFolder("")
 					}
 				}
 				if a.authorID != "" {
@@ -1704,6 +1707,30 @@ func (a *desktopApp) viewMain(c *ui.Context, p appPalette) {
 					}
 
 					cardEl := ui.Column(c).Fill().Padding(6).Gap(6).Radius(10).Background(p.surface).Cursor(ui.CursorPointer)
+					if a.org.editing() && selected && !a.org.busy {
+						cardEl.PopoverMenu(func(m *ui.Menu) {
+							if m.Item("删除选中项…").Chosen() {
+								a.deleteSelected()
+							}
+						})
+					} else if a.picker == nil && !a.org.open {
+						cardEl.PopoverMenu(func(m *ui.Menu) {
+							if m.Item("在资源管理器中显示").Chosen() {
+								if abs, err := a.activeLib.CheckedFile(card.PrimaryFile); err == nil {
+									_ = core.RevealInExplorer(abs)
+								} else {
+									a.errMsg = err.Error()
+								}
+							}
+							m.Separator()
+							if m.Item("删除「" + shortName(card.PrimaryFile.Name) + "」…").Chosen() {
+								a.deleteFile(card.PrimaryFile)
+							}
+							if card.MotionFile != nil && m.Item("删除实况视频…").Chosen() {
+								a.deleteFile(*card.MotionFile)
+							}
+						})
+					}
 					if a.org.editing() {
 						cells[card.MediaID] = cardEl.Bounds()
 						if !a.org.busy {
@@ -1892,8 +1919,14 @@ func (a *desktopApp) viewDetail(c *ui.Context, p appPalette, full bool) {
 						_ = core.OpenWithSystem(abs)
 					}
 				}
+				if a.picker == nil && iconBtn(c, p, "delete-file", line.Trash(), 15, p.danger, "删除当前文件，移到回收站").Clicked() {
+					a.deletePreview()
+				}
 			})
 
+			if a.detailCard == nil {
+				return
+			}
 			if card.CardKind == core.CardKindPair && card.MotionFile != nil {
 				mode := 0
 				if a.showMotion {

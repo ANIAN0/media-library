@@ -286,6 +286,9 @@ func (a *desktopApp) editPanel(c *ui.Context, p appPalette) {
 		ui.Text(c, "在网格中点选、框选或按 Ctrl / Shift 多选").FontSize(12).TextColor(p.caption)
 		return
 	}
+	if secondaryBtn(c, p, "delete-selected", line.Trash(), "删除选中项", "移到回收站 (Delete)").Clicked() {
+		a.deleteSelected()
+	}
 	if o.prepared == nil {
 		if primaryBtn(c, p, "prepare", nil, "预览选中素材", "") {
 			a.runEdit("preview")
@@ -440,14 +443,7 @@ func (a *desktopApp) runEdit(action string) {
 	if action == "undo" {
 		r = core.EditRequest{RequestID: o.undo}
 	} else {
-		ids := slices.Collect(o.selected.All())
-		if o.all {
-			r.GridSnapshot = o.gridSnapshot
-			r.Query = &core.QueryRequest{QueryParams: o.loaded, LibraryIDs: []string{a.activeLib.ID}}
-			r.Exclude = ids
-		} else {
-			r.MediaIDs = ids
-		}
+		o.fillSelection(&r, a.activeLib.ID)
 		if v := o.prepared; v != nil {
 			r.Revision = &v.Revision
 			r.Snapshot = v.Snapshot
@@ -508,6 +504,7 @@ func (a *desktopApp) clickOrganizeCard(i int, mods ui.Modifiers) {
 	id := a.cards[i].MediaID
 	switch {
 	case mods&ui.Shift != 0 && a.selectedID >= 0 && a.selectedID < len(a.cards):
+		o.all = false
 		o.selected.Clear()
 		for j := min(i, a.selectedID); j <= max(i, a.selectedID); j++ {
 			o.selected.Add(a.cards[j].MediaID)
@@ -560,4 +557,15 @@ func (o *organizer) dragSelect(c *ui.Context, p appPalette, grid ui.Element, cel
 		}
 	}
 	ui.Box(c).Absolute().Left(left+16).Top(top+16).Size(width, height).Border(1, p.accent).Background(p.dropOverlay)
+}
+
+func (o *organizer) fillSelection(r *core.EditRequest, libraryID string) {
+	ids := slices.Collect(o.selected.All())
+	if o.all {
+		r.GridSnapshot = o.gridSnapshot
+		r.Query = &core.QueryRequest{QueryParams: o.loaded, LibraryIDs: []string{libraryID}}
+		r.Exclude = ids
+	} else {
+		r.MediaIDs = ids
+	}
 }
