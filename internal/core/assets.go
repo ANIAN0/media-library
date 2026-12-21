@@ -447,3 +447,33 @@ func (s *IndexStore) findContent(ctx context.Context, lib Library, size *int64, 
 	}
 	return rows.Err()
 }
+
+// DeletionTarget pins the indexed file identity across the confirmation dialog.
+func (s *IndexStore) DeletionTarget(ctx context.Context, lib Library, shown FileRecord) (FileRecord, error) {
+	if lib.ID != s.libraryID {
+		return FileRecord{}, invalid("媒体库已切换")
+	}
+	f, err := s.indexedFile(ctx, shown.RelPath)
+	if err != nil || f.ID != shown.ID || f.Version != shown.Version {
+		return FileRecord{}, invalid("文件已变化，请刷新索引后重试")
+	}
+	return lib.pinFile(f)
+}
+
+func (lib Library) pinFile(f FileRecord) (FileRecord, error) {
+	abs, err := lib.CheckedFile(f)
+	if err != nil {
+		return FileRecord{}, err
+	}
+	if f.identity == "" {
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return FileRecord{}, err
+		}
+		f.identity, err = mediaFileIdentity(abs, info)
+		if err != nil || f.identity == "" {
+			return FileRecord{}, invalid("无法确认文件身份，请刷新索引后重试")
+		}
+	}
+	return f, nil
+}

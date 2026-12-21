@@ -546,3 +546,25 @@ func parseFilterTime(raw string) (time.Time, bool) {
 	}
 	return time.Time{}, false
 }
+
+// FolderTree groups indexed paths by parent, preserving sibling order.
+func (s *IndexStore) FolderTree(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT rel_path FROM folders WHERE rel_path <> '' ORDER BY name COLLATE NOCASE, rel_path")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	children := make(map[string][]string)
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return nil, err
+		}
+		parent := ""
+		if i := strings.LastIndexByte(rel, '/'); i >= 0 {
+			parent = rel[:i]
+		}
+		children[parent] = append(children[parent], rel)
+	}
+	return children, rows.Err()
+}
